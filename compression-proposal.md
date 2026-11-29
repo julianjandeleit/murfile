@@ -1,95 +1,147 @@
+# DAC-Coded Offline Soundbooks
 
-Implementation Specification: Real-Time Neural Audio Streaming for Physical Soundbooks
+## 1. Decision and goals
 
+Add a DAC-based audio profile to Soundbook while retaining the existing byte-exact Ogg Opus profile for compatibility.
 
-1. System Overview
+Confirmed product requirements:
 
-This specification defines the production pipeline for compressing acoustic music tracks into ~166 KiB binary files (6.0 kbps) and decoding them in real time (1.2x+ real-time, buffer-free live play) inside modern mobile and desktop web browsers (Android Chrome, iOS/iPadOS 18+ Safari, Desktop Chromium) using Descript Audio Codec (DAC, 16 kHz) and ONNX Runtime Web.
-• Target Hardware: Modern smartphones, tablets, and desktops supporting WebGPU and ≥ 4 GB RAM.
-• Audio Fidelity: Warm, artifact-free reproduction of acoustic steel-string guitar and piano at 16 kHz (upsampled cleanly to 48 kHz for playback).
+- The DAC audio quality is considered acceptable and has been tested on Android.
+- The compressed audio data itself is carried in the MQR1 QR pages. A track URL is never required.
+- The player is a network-accessible, installable PWA. It performs scanning, reconstruction, DAC decoding, and playback locally; it does not upload QR data or audio.
+- After the player and its decoder models have been prepared for offline use, scanning and playback must work without a network connection.
+- Host the PWA on HTTPS infrastructure that can provide the required cross-origin isolation headers. GitHub Pages does not provide the response-header configuration required by this deployment.
 
-2. Offline Encoding & Model Export Pipeline
+The initial bitrate target is 6 kbit/s: 12 RVQ codebooks, 10 bits per token, 50 frames/s. The packed token payload is approximately 166 KiB for 3:47, excluding the versioned container header. These values are format parameters to validate against the exact DAC model used by the encoder and decoder.
 
+## 2. Versioned DAC bitstream
 
-2.1 Audio Preprocessing & Bitstream Packing (encode_dac_16k.py)
+Define a versioned Soundbook DAC container before implementing the CLI or browser decoder. The container describes both token packing and the exact decoder model; a token stream must not silently be interpreted with a different model revision.
 
-1. Channel & Frequency Preparation (ffmpeg):
-	• Extract a single clean channel (pan=mono|c0=c0) to prevent stereo-to-mono phase cancellation (comb-filtering) on acoustic instruments.
-	• Apply a sub-bass filter (highpass=f=40) without dynamic compression or loudness normalization (loudnorm), preserving original track dynamics.
-	• Resample to 16,000 Hz, mono, float32 PCM.
-2. Neural Quantization:
-	• Load descript-audio-codec (model_type="16khz", 50 frames/sec, 320 samples/frame).
-	• Encode audio in non-overlapping 10-second chunks (500 frames) with n_quantizers=12 (12 RVQ codebooks × 10 bits per token = 6.0 kbps).
-3. Binary Container Format (.bin):
-	• Byte 0 (uint8): Number of codebooks (12).
-	• Bytes 1–2 (uint16, Little-Endian): Total frame count (num_frames).
-	• Bytes 3+: Time-major 10-bit packed bitstream ((num_frames * 12 * 10 + 7) // 8 bytes, ~166 KiB for a 3:47 track).
+Proposed fields:
 
-2.2 Split ONNX Model Export (export_dac_16k_split.py)
+- Magic and container version, for example `SBDAC` plus a version byte.
+- Model identifier and model-artifact digest.
+- Sample rate, frame rate, codebook count, and token packing version/bit order.
+- Frame count as an unsigned 32-bit value; a 16-bit count would limit 50 fps content to about 21 minutes.
+- Audio duration and any source-channel/downmix metadata needed for playback and provenance.
+- Packed time-major token payload and a SHA-256 digest covering the payload.
 
-Strip all PyTorch weight_norm hooks (torch.nn.utils.remove_weight_norm) prior to export and split the model into two separate FP32 ONNX graphs (opset_version=17):
+For the initial profile, use the tested 16 kHz DAC model, 50 frames/s, 12 codebooks, and 10-bit indices. Confirm the model's actual codebook cardinality and tensor layout in the reference implementation rather than inferring them only from the bitrate calculation.
 
-Model Artifact	Size	Execution Target	Input Tensor	Output Tensor	Purpose
-dac_16k_quantizer.onnx	~2 MB	CPU (wasm)	codes: int64 [1, 12, frames]	z: float32 [1, 1024, frames]	Codebook table lookup (from_codes)
-dac_16k_decoder.onnx	~88 MB	GPU (webgpu)	z: float32 [1, 1024, frames]	audio: float32 [1, 1, samples]	Transposed convolutions & Snake activations
+The encoder must define handling of the final partial frame and chunk boundaries. Encoding independent, non-overlapping 10-second chunks is acceptable only if reference comparisons confirm that it does not create audible boundary artifacts; otherwise encode with context overlap and specify which boundary tokens are retained.
 
+## 3. Offline encoder and ONNX artifacts
 
-3. Client-Side Runtime & Mandatory Engineering Fixes
+### 3.1 Encoder
 
-To achieve real-time throughput and distortion-free audio on mobile GPUs without pre-buffering, five architectural rules must be enforced in the Web Worker and Audio Engine:
-1. Hybrid CPU/GPU Execution Split:
-	• Mobile GPUs (such as ARM Mali-G715) fail on INT64 indexing operations inside WebGPU compute shaders, corrupting tensor reads and producing distorted audio.
-	• Execute dac_16k_quantizer.onnx exclusively on the WASM CPU backend (< 1 ms per chunk) and feed the resulting float32 latent tensor z into dac_16k_decoder.onnx on the WebGPU backend.
-2. Strict FP32 Model Precision:
-	• Keep both ONNX models in FP32. FP16 causes numerical overflow (NaN) in the Snake activation reciprocals (x + sin²(x)) on mobile GPUs, while INT8 dynamic quantization degrades high-frequency oscillations.
-3. Fixed-Shape Tensor Padding & Warmup:
-	• Pad every inference chunk to a constant length of FIXED_WIN_FRAMES = 140.
-	• Execute one dummy inference pass ([1, 1024, 140]) during Web Worker initialization so WebGPU compiles and caches all shaders once, preventing per-chunk shader compilation stalls.
-4. Bidirectional Context Cropping (400 ms Overlap):
-	• Decode CORE_FRAMES = 100 (2.0s) per playback step surrounded by PAD_FRAMES = 20 (400 ms) of real past and future token context (20 + 100 + 20 = 140 frames).
-	• Discard the outer 20 frames (6,400 samples) on both ends after inference to eliminate ConvTranspose1d zero-padding boundary artifacts.
-5. Explicit 16 kHz → 48 kHz Upsampling:
-	• Initialize AudioContext({ sampleRate: 48000 }) to match native mobile hardware output rates.
-	• Upsample each cropped 16 kHz PCM buffer (32,000 samples) to 48 kHz (96,000 samples) via 3x linear interpolation before scheduling AudioBufferSourceNode playback, preventing OS-level resampling glitches.
+Add an offline `soundbook encode-dac` path:
 
-4. Progressive Streaming Data Flow
+1. Validate input audio and convert it to the tested DAC input format: 16 kHz mono float32.
+2. Make channel handling explicit. Do not silently select only the left channel for stereo input; either apply a documented downmix policy or reject unsupported layouts.
+3. Run the exact tested DAC model and pack its tokens using the versioned container specification.
+4. Pass the complete container bytes to the existing MQR1 grid encoder. The resulting QR pages contain the audio payload, not a URL.
+5. Write a manifest with container/model versions, hashes, QR/grid parameters, page count, and duration.
 
-Code ausblenden
-Diagramm-SVG herunterladen
-ASCII
-[QR Code Scan: https://<domain>/?track=Track3_dac16.bin]
-       │
-       ▼
-[Main Thread: dac16Engine.js]
-  ├─ Progressive fetch() stream reader
-  ├─ Unpacks 10-bit tokens on the fly into allTokens[]
-  └─ Triggers first decode once 120 frames (100 core + 20 right pad) arrive:
-       │
-       ▼
-[Worker Thread: dac16Worker.js]
-  ├─ Pads window [winStart..winEnd] to fixed shape [1, 12, 140]
-  ├─ Step 1 (WASM CPU): quantizerSession.run({ codes }) -> z [1, 1024, 140]
-  ├─ Step 2 (WebGPU):   decoderSession.run({ z })     -> audio [1, 1, 44800]
-  └─ Transfers Float32Array PCM back to Main Thread
-       │
-       ▼
-[Main Thread: WebAudio API @ 48 kHz]
-  ├─ Crops outer 20-frame context margins -> 32,000 samples (2.0s @ 16 kHz)
-  ├─ 3x linear upsample -> 96,000 samples (2.0s @ 48 kHz)
-  └─ Schedules seamless gapless playback via nextPlayTime
-Verwende Code mit Vorsicht.
+Keep the Python/PyTorch model tooling isolated to offline encoding and model export. The normal Node/browser transport and decoding paths should not require PyTorch.
 
-5. Production Deployment Checklist
+### 3.2 Browser models
 
-1. HTTPS & Cross-Origin Isolation Headers:
-Serve the application strictly over https:// with the following HTTP response headers (via _headers on Cloudflare Pages / Netlify or web server config) to enable SharedArrayBuffer and WebGPU:text
-/*
-  Cross-Origin-Opener-Policy: same-origin
-  Cross-Origin-Embedder-Policy: require-corp
-Verwende Code mit Vorsicht.
-2. Static Public Assets (public/):
-	• /dac_16k_quantizer.onnx (~2 MB)
-	• /dac_16k_decoder.onnx (~88 MB)
-	• /tracks/Track1_dac16.bin, /tracks/Track2_dac16.bin, /tracks/Track3_dac16.bin (~166 KiB each)
-3. Browser Caching (Service Worker):
-Cache both .onnx files in browser CacheStorage upon first QR scan so subsequent track scans start immediately with zero model download overhead.
+Export two ONNX graphs from the pinned DAC model:
+
+| Artifact | Initial execution target | Purpose |
+|---|---|---|
+| `dac_16k_quantizer.onnx` | WASM CPU | Map integer RVQ codes to latent tensor `z` |
+| `dac_16k_decoder.onnx` | WebGPU where supported | Decode `z` to 16 kHz PCM |
+
+The proposal estimates model sizes of about 2 MB and 88 MB respectively; measure and record the actual artifacts. Start with FP32 as the correctness reference. Validate any reduced precision separately against the known-good output and target devices.
+
+The hybrid WASM/WebGPU split, WASM threading, tensor shapes, and performance claims (including sub-millisecond quantizer execution) are hypotheses to verify with the exported graphs. Do not make a hardware-specific behavior such as INT64 indexing failure a universal assumption without reproducing it on the supported device matrix.
+
+## 4. Local browser decoding and playback
+
+Run inference in a Web Worker so QR scanning and the UI remain responsive. For a 50 fps model, the proposed streaming window is:
+
+- 100 core frames = 2 seconds of output.
+- 20 frames of left context and 20 frames of right context = 400 ms each.
+- Fixed decoder input: 140 frames.
+- At 320 samples per frame, 140 frames produce 44,800 samples. Cropping 20 frames from either side leaves the 32,000-sample, 2-second core.
+
+At the start of a track, left context must use the model's defined start-boundary handling; at the end, right context must be padded according to the reference decoder. Validate these boundaries against full-track reference decoding.
+
+Begin playback after the first complete core window and its required right context are available. Keep a small playback safety buffer and schedule chunks continuously; do not describe the design as buffer-free. Prefer browser/Web Audio resampling from 16 kHz to the output device rate, or compare a higher-quality explicit resampler. Do not require linear interpolation unless listening and measurements show it is adequate.
+
+When a required page or token range is missing, retain later recovered pages but stop at the gap. Resume decoding and playback when the missing range arrives, preserving the existing Soundbook wait-at-missing-pages behavior.
+
+## 5. MQR1 integration
+
+MQR1 remains the transport and protects arbitrary binary payload bytes. Add a new Soundbook DAC envelope/profile version rather than changing the meaning of existing Ogg Opus envelope versions.
+
+Each Soundbook page represents a contiguous byte range of the versioned DAC container and carries page identity, page count, range/length metadata, and a per-page integrity digest. The complete container also has an end-to-end digest. RaptorQ continues to recover individual grid pages; playback consumes only contiguous, verified token ranges.
+
+The browser must never fetch a track from a server. The only network resources are the PWA and its pinned decoder assets. Scanned MQR1 frames, reconstructed DAC data, and audio remain on the device.
+
+## 6. PWA and hosting
+
+The current web apps do not yet include a PWA manifest or service worker. Add:
+
+- A web app manifest, icons, installability metadata, and an offline application shell.
+- A service worker to cache the application shell and versioned same-origin runtime assets.
+- An explicit **Prepare for offline** action for the large ONNX model assets. Show download progress, verify artifact digests, handle storage/quota errors, and only report offline readiness after all required model files are present and verified.
+- A storage estimate and, where supported, a request for persistent storage. Do not assume browser caches can never be evicted.
+- A model-version update flow that retains the currently working model until its replacement has downloaded and passed integrity checks.
+
+First-time installation/preparation requires network access. Once the app shell and model version have been prepared, the player should launch and decode QR-contained tracks offline. The service worker must never cache or upload scanned track contents as a substitute for the QR payload.
+
+Host the app, WASM runtime, and ONNX assets on the same origin where practical. Configure HTTPS and the required `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers for the selected WASM threading/runtime configuration. These headers are a hosting prerequisite for cross-origin isolation/SharedArrayBuffer use; verify the exact runtime requirements and ensure every loaded resource is compatible with the embedder policy. WebGPU availability is a separate capability and must be checked at runtime.
+
+## 7. Implementation stages and acceptance gates
+
+### Stage 1 — Freeze the bitstream and reference behavior
+
+- Pin the DAC model/version and record its digest.
+- Specify the binary header, token packing, frame-count limits, padding, and chunk-boundary behavior.
+- Produce known-good reference encodings and full-track decoded PCM fixtures.
+- Confirm format-version and payload-hash validation.
+
+**Gate:** independent implementations can parse the same fixture and recover identical token indices; ONNX export can be compared with the pinned reference.
+
+### Stage 2 — Offline encoder and QR roundtrip
+
+- Implement the DAC container writer and `soundbook encode-dac`.
+- Reuse the existing MQR1 page/grid encoder and manifest conventions.
+- Test file sizes, page ordering, corrupted data, and RaptorQ recovery with missing QR cells/pages.
+
+**Gate:** scanning/reconstructing all pages yields the byte-identical DAC container and passes both page and whole-container hashes.
+
+### Stage 3 — ONNX export and device inference
+
+- Export the quantizer and decoder graphs and compare their output with the pinned reference.
+- Implement worker-based WASM/WebGPU inference and explicit capability/error reporting.
+- Benchmark cold startup, model memory, warm inference, sustained decode speed, and thermally steady performance on the tested Android device.
+- Test iOS Safari separately before claiming it as supported; retain a clear unsupported-device path.
+
+**Gate:** output matches reference tolerances, and sustained decoding is at least 1.2× real time on the minimum supported device. For a 2-second core, the measured decode step should complete in at most about 1.67 seconds at the agreed percentile.
+
+### Stage 4 — Incremental Soundbook playback
+
+- Add the new DAC Soundbook envelope/version and page reconstruction path.
+- Feed only contiguous, verified token ranges into the decoder.
+- Implement context windows, boundary handling, gap waiting/resume, and continuous Web Audio scheduling.
+
+**Gate:** playback begins after the first complete window, pauses cleanly at a missing required page, resumes when it arrives, and has no underruns in a sustained test on the minimum supported device.
+
+### Stage 5 — PWA, offline preparation, and deployment
+
+- Add the manifest, service worker, offline shell, and explicit model preparation/update UI.
+- Deploy to a host supporting the required response headers and same-origin model/WASM delivery.
+- Test first install online, prepared offline launch, QR-only offline playback, cache eviction/error handling, and model updates.
+
+**Gate:** after successful offline preparation, disable networking and verify that the app launches, scans QR pages, reconstructs the DAC stream, and plays it without any track-data request.
+
+## 8. Compatibility and deployment notes
+
+- Preserve existing Ogg Opus Soundbooks and the current Soundbook mode during rollout.
+- Ship each DAC container and model version as an explicit compatible pair; reject unknown versions with a visible message.
+- Treat Android as the initial validated platform based on the existing codec test. Do not infer iOS support from Android or from WebGPU API presence alone.
+- The QR payload remains self-contained, so printed/displayed Soundbook pages work offline with a prepared player; hosting the PWA does not put track data online.

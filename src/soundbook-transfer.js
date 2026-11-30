@@ -2,6 +2,8 @@ const MAGIC_V1 = new Uint8Array([0x53, 0x4e, 0x44, 0x42, 0x4f, 0x4f, 0x4b, 0x31]
 const MAGIC_V2 = new Uint8Array([0x53, 0x4e, 0x44, 0x42, 0x4f, 0x4f, 0x4b, 0x32]);
 const MAGIC_V3 = new Uint8Array([0x53, 0x4e, 0x44, 0x42, 0x4f, 0x4f, 0x4b, 0x33]);
 const MAGIC_V4 = new Uint8Array([0x53, 0x4e, 0x44, 0x42, 0x4f, 0x4f, 0x4b, 0x34]);
+const MAGIC_V5 = new Uint8Array([0x53, 0x4e, 0x44, 0x42, 0x4f, 0x4f, 0x4b, 0x35]);
+const SOUNDBOOK_DAC_CODEC = 2;
 export const SOUNDBOOK_HEADER_LENGTH = 89;
 export const SOUNDBOOK_SEGMENT_HEADER_LENGTH = 121;
 export const SOUNDBOOK_CHUNK_HEADER_LENGTH = 121;
@@ -171,6 +173,59 @@ export function createSoundbookChunkEnvelope({
   return output;
 }
 
+/** Create a fixed-size page envelope for a byte range of a DAC container. */
+export function createSoundbookDacChunkEnvelope({
+  bookId,
+  pageIndex,
+  pageCount,
+  containerLength,
+  chunkLength,
+  chunkCapacity,
+  durationMicros,
+  containerSha256,
+  chunkSha256,
+  chunk,
+}) {
+  if (!isInteger(pageIndex) || !isInteger(pageCount, 1) ||
+      pageCount > MAX_SOUNDBOOK_PAGES || pageIndex >= pageCount) {
+    throw new RangeError('Invalid Soundbook page index or count.');
+  }
+  if (!isInteger(containerLength, 1) || !isInteger(chunkCapacity, 1) ||
+      !isInteger(chunkLength, 1) || chunkLength > chunkCapacity ||
+      !isInteger(durationMicros, 1)) {
+    throw new RangeError('Invalid Soundbook DAC container or chunk metadata.');
+  }
+  if (!(chunk instanceof Uint8Array) || chunk.byteLength !== chunkCapacity) {
+    throw new TypeError('chunk must be a Uint8Array with chunkCapacity bytes.');
+  }
+  if (pageCount !== Math.ceil(containerLength / chunkCapacity)) {
+    throw new RangeError('Soundbook page count does not match the DAC container length.');
+  }
+  const expectedChunkLength = Math.min(chunkCapacity, containerLength - pageIndex * chunkCapacity);
+  if (chunkLength !== expectedChunkLength) {
+    throw new RangeError('Soundbook DAC chunk length does not match its page position.');
+  }
+
+  const id = hexToBytes(bookId, 16, 'bookId');
+  const chunkHash = hexToBytes(chunkSha256, 32, 'chunkSha256');
+  const containerHash = hexToBytes(containerSha256, 32, 'containerSha256');
+  const output = new Uint8Array(SOUNDBOOK_CHUNK_HEADER_LENGTH + chunkCapacity);
+  output.set(MAGIC_V5, 0);
+  output.set(id, 8);
+  const view = new DataView(output.buffer);
+  view.setUint32(24, pageIndex, false);
+  view.setUint32(28, pageCount, false);
+  view.setBigUint64(32, BigInt(containerLength), false);
+  view.setUint32(40, chunkLength, false);
+  view.setUint32(44, chunkCapacity, false);
+  view.setBigUint64(48, BigInt(durationMicros), false);
+  output[56] = SOUNDBOOK_DAC_CODEC;
+  output.set(chunkHash, 57);
+  output.set(containerHash, 89);
+  output.set(chunk, SOUNDBOOK_CHUNK_HEADER_LENGTH);
+  return output;
+}
+
 function hasMagic(bytes, magic) {
   return bytes.byteLength >= magic.byteLength &&
     magic.every((byte, index) => bytes[index] === byte);
@@ -329,9 +384,64 @@ function parseSoundbookV3(bytes, format = 'SOUNDBOOK-3') {
   };
 }
 
+function parseSoundbookDacChunkEnvelope(bytes) {
+  if (bytes.byteLength < SOUNDBOOK_CHUNK_HEADER_LENGTH) {
+    throw new Error('Truncated Soundbook DAC chunk envelope.');
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const pageIndex = view.getUint32(24, false);
+  const pageCount = view.getUint32(28, false);
+  const containerLengthBig = view.getBigUint64(32, false);
+  const chunkLength = view.getUint32(40, false);
+  const chunkCapacity = view.getUint32(44, false);
+  const durationMicrosBig = view.getBigUint64(48, false);
+
+  if (bytes[56] !== SOUNDBOOK_DAC_CODEC) {
+    throw new Error('Unsupported Soundbook DAC page codec.');
+  }
+  if (containerLengthBig > BigInt(Number.MAX_SAFE_INTEGER) ||
+      durationMicrosBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error('Soundbook DAC metadata exceeds the safe integer range.');
+  }
+  const containerLength = Number(containerLengthBig);
+  const durationMicros = Number(durationMicrosBig);
+  if (pageCount < 1 || pageCount > MAX_SOUNDBOOK_PAGES ||
+      pageIndex >= pageCount || containerLength < 1 ||
+      chunkCapacity < 1 || chunkLength < 1 || chunkLength > chunkCapacity ||
+      bytes.byteLength !== SOUNDBOOK_CHUNK_HEADER_LENGTH + chunkCapacity ||
+      pageCount !== Math.ceil(containerLength / chunkCapacity) ||
+      durationMicros < 1) {
+    throw new Error('Invalid Soundbook DAC chunk metadata.');
+  }
+  const expectedChunkLength = Math.min(chunkCapacity, containerLength - pageIndex * chunkCapacity);
+  if (chunkLength !== expectedChunkLength) {
+    throw new Error('Soundbook DAC chunk length does not match its page position.');
+  }
+
+  const paddedChunk = bytes.subarray(SOUNDBOOK_CHUNK_HEADER_LENGTH);
+  for (let index = chunkLength; index < paddedChunk.byteLength; index += 1) {
+    if (paddedChunk[index] !== 0) throw new Error('Soundbook DAC chunk padding is not zero-filled.');
+  }
+  return {
+    format: 'SOUNDBOOK-5',
+    bookId: bytesToHex(bytes.subarray(8, 24)),
+    pageIndex,
+    pageCount,
+    audioLength: containerLength,
+    chunkLength,
+    chunkCapacity,
+    durationMicros,
+    codec: 'dac-container',
+    chunkSha256: bytesToHex(bytes.subarray(57, 89)),
+    audioSha256: bytesToHex(bytes.subarray(89, 121)),
+    chunkBytes: paddedChunk.slice(0, chunkLength),
+  };
+}
+
 /** Parse and validate a Soundbook page envelope, or return undefined for other payloads. */
 export function parseSoundbookPageEnvelope(bytes) {
   if (!(bytes instanceof Uint8Array)) return undefined;
+  if (hasMagic(bytes, MAGIC_V5)) return parseSoundbookDacChunkEnvelope(bytes);
   if (hasMagic(bytes, MAGIC_V4)) return parseSoundbookV3(bytes, 'SOUNDBOOK-4');
   if (hasMagic(bytes, MAGIC_V3)) return parseSoundbookV3(bytes);
   if (hasMagic(bytes, MAGIC_V1)) return parseSoundbookV1(bytes);

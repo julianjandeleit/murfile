@@ -28,6 +28,10 @@ const elements = {
   playbackButton: $('playbackButton'),
   audioStatus: $('audioStatus'),
   downloadButton: $('downloadButton'),
+  offlineButton: $('offlineButton'),
+  offlineStatus: $('offlineStatus'),
+  dacPrepareButton: $('dacPrepareButton'),
+  dacStatus: $('dacStatus'),
 };
 
 const decoder = new SoundbookDecoder();
@@ -38,6 +42,7 @@ const supportsOggOpus = Boolean(
 const canvas = document.createElement('canvas');
 const context = canvas.getContext('2d', { willReadFrequently: true });
 const qrWorker = new Worker(new URL('../../../web/src/workers/qr-worker.js', import.meta.url), { type: 'module' });
+const dacWorker = new Worker(new URL('./workers/dac-decoder-worker.js', import.meta.url), { type: 'module' });
 const FRAME_INTERVAL_MS = 190;
 
 let mediaStream;
@@ -65,6 +70,20 @@ let progressiveFinished = false;
 let playbackRequested = false;
 let playbackError = '';
 let lastScanError = '';
+let dacPrepared = false;
+let dacAudioContext;
+let dacNextFrame = 0;
+let dacFrameTotal = 0;
+let dacFinished = false;
+let dacDecodeInProgress = false;
+let dacPumpStarting = false;
+let dacWaitingForMore = false;
+let dacScheduledUntil = 0;
+let dacPumpTimer;
+let dacRequestId = 0;
+const pendingDacDecodes = new Map();
+const DAC_CORE_FRAMES = 100;
+const DAC_CONTEXT_FRAMES = 20;
 
 function setCameraState(label, live = false) {
   elements.cameraState.className = `state-chip${live ? ' state-live' : ''}`;
@@ -77,6 +96,32 @@ function setCameraState(label, live = false) {
 }
 
 function updatePlaybackUi(status) {
+  if (status.format === 'SOUNDBOOK-5') {
+    elements.dacPrepareButton.hidden = false;
+    elements.playbackButton.hidden = status.pageCount === null;
+    elements.playbackButton.disabled = !dacPrepared || !status.audioAvailable;
+    elements.playbackButton.textContent = playbackRequested
+      ? 'Pause playback'
+      : dacFinished ? 'Play DAC audio again'
+        : dacNextFrame > 0 ? 'Play / resume DAC audio'
+        : 'Play DAC audio';
+    if (dacWaitingForMore && !status.complete) {
+      elements.audioStatus.textContent =
+        `Playback is waiting at the missing-page gap after frame ${dacNextFrame}. Scan the missing page to continue.`;
+    } else if (dacDecodeInProgress) {
+      elements.audioStatus.textContent = `Decoding DAC audio near frame ${dacNextFrame}…`;
+    } else if (dacFinished) {
+      elements.audioStatus.textContent = 'DAC playback finished. Press Play to replay.';
+    } else if (status.audioAvailable) {
+      elements.audioStatus.textContent =
+        `${status.completedPages} of ${status.pageCount} pages complete. DAC playback uses contiguous verified frames and waits at gaps.`;
+    } else {
+      elements.audioStatus.textContent =
+        `Waiting for the first contiguous DAC frames. ${status.completedPages} of ${status.pageCount} pages are complete.`;
+    }
+    return;
+  }
+
   if (status.format === 'SOUNDBOOK-3' || status.format === 'SOUNDBOOK-4') {
     elements.playbackButton.hidden = status.pageCount === null;
     elements.playbackButton.disabled = !supportsOggOpus || progressivePlayableBytes.byteLength === 0;
@@ -254,6 +299,12 @@ function playProgressiveSource() {
 }
 
 function onAudioEnded() {
+  if (playbackMode === 'dac') {
+    playbackRequested = false;
+    waitingForPageIndex = null;
+    updatePlaybackUi(decoder.status);
+    return;
+  }
   if (playbackMode === 'progressive') {
     progressivePlaybackTime = elements.audioPlayer.currentTime || progressivePlaybackTime;
     if (!playbackRequested) return;
@@ -325,7 +376,9 @@ function renderStatus() {
       elements.statusTitle.textContent = 'All pages reconstructed and verified';
       const description = status.format === 'SOUNDBOOK-3' || status.format === 'SOUNDBOOK-4'
         ? 'byte-identical original Ogg Opus bytes'
-        : 'chained Ogg bytes';
+        : status.format === 'SOUNDBOOK-5'
+          ? 'verified SBDAC v1 container'
+          : 'chained Ogg bytes';
       elements.statusDetail.textContent = `Book ${status.bookId} · ${status.audioBytes.toLocaleString()} ${description} · ` +
         `${(status.audioDurationMicros / 1_000_000).toFixed(1)} seconds. All pages are verified.`;
     } else {
@@ -375,9 +428,20 @@ function renderStatus() {
   if (status.complete) {
     elements.downloadButton.hidden = false;
     elements.downloadButton.disabled = false;
+    elements.downloadButton.textContent = status.format === 'SOUNDBOOK-5'
+      ? 'Download complete SBDAC container'
+      : 'Download complete Ogg Opus book';
   } else {
     elements.downloadButton.hidden = true;
     elements.downloadButton.disabled = true;
+  }
+  const isDacBook = status.format === 'SOUNDBOOK-5';
+  elements.dacPrepareButton.hidden = !isDacBook;
+  if (isDacBook) {
+    elements.dacPrepareButton.disabled = dacPrepared;
+    elements.dacPrepareButton.textContent = dacPrepared
+      ? 'DAC models ready'
+      : 'Prepare DAC decoder';
   }
   updatePlaybackUi(status);
 }
@@ -471,22 +535,25 @@ async function handleQrTexts(texts) {
     } else if (result.kind === 'page-complete') {
       lastScanError = '';
       elements.statusTitle.textContent = `Page ${result.pageIndex + 1} reconstructed`;
-      if (result.chunkBytes) {
+      if (result.chunkBytes && result.status.format !== 'SOUNDBOOK-5') {
         addAudioChunk(result.pageIndex, result.chunkBytes);
       } else if (result.segmentBytes) {
         addAudioSegment(result.playbackPageIndex, result.playbackPageCount, result.segmentBytes);
       }
     } else if (result.kind === 'book-complete') {
       lastScanError = '';
-      if (result.chunkBytes) {
+      if (result.chunkBytes && result.status.format !== 'SOUNDBOOK-5') {
         addAudioChunk(result.pageIndex, result.chunkBytes);
-      } else {
+      } else if (result.segmentBytes) {
         addAudioSegment(result.playbackPageIndex, result.playbackPageCount, result.segmentBytes);
       }
       elements.statusTitle.textContent = 'All pages reconstructed and verified';
     }
   }
   renderStatus();
+  if (playbackRequested && decoder.status.format === 'SOUNDBOOK-5') {
+    void pumpDacPlayback();
+  }
 }
 
 qrWorker.addEventListener('message', (event) => {
@@ -525,6 +592,164 @@ qrWorker.addEventListener('error', (event) => {
   elements.statusDetail.textContent = event.message;
 });
 
+const dacSources = new Set();
+
+async function pumpDacPlayback() {
+  if (!playbackRequested || !dacPrepared || dacDecodeInProgress || dacPumpStarting ||
+      decoder.status.format !== 'SOUNDBOOK-5') return;
+  dacPumpStarting = true;
+  try {
+    if (!dacAudioContext) dacAudioContext = new AudioContext();
+    if (dacAudioContext.state === 'suspended') await dacAudioContext.resume();
+  } catch (error) {
+    dacPumpStarting = false;
+    playbackRequested = false;
+    elements.dacStatus.textContent = `Audio output could not start: ${error.message}`;
+    updatePlaybackUi(decoder.status);
+    return;
+  }
+  dacPumpStarting = false;
+  if (!playbackRequested || decoder.status.format !== 'SOUNDBOOK-5') return;
+
+  const leftContext = Math.min(DAC_CONTEXT_FRAMES, dacNextFrame);
+  const rangeStart = dacNextFrame - leftContext;
+  let range;
+  try {
+    range = decoder.getDacTokenFrames(
+      rangeStart,
+      leftContext + DAC_CORE_FRAMES + DAC_CONTEXT_FRAMES,
+    );
+  } catch (error) {
+    playbackRequested = false;
+    elements.dacStatus.textContent = `DAC frame data is invalid: ${error.message}`;
+    updatePlaybackUi(decoder.status);
+    return;
+  }
+  if (!range) {
+    dacWaitingForMore = !decoder.complete;
+    if (decoder.complete && dacFrameTotal > 0 && dacNextFrame >= dacFrameTotal &&
+        dacSources.size === 0) {
+      playbackRequested = false;
+      dacFinished = true;
+    }
+    updatePlaybackUi(decoder.status);
+    return;
+  }
+
+  dacFrameTotal = range.header.frameCount;
+  if (dacNextFrame >= dacFrameTotal) {
+    if (decoder.complete && dacSources.size === 0) {
+      playbackRequested = false;
+      dacFinished = true;
+    }
+    dacWaitingForMore = false;
+    updatePlaybackUi(decoder.status);
+    return;
+  }
+
+  const availableCoreFrames = range.frameCount - leftContext;
+  if (availableCoreFrames < 1) {
+    dacWaitingForMore = !decoder.complete;
+    updatePlaybackUi(decoder.status);
+    return;
+  }
+  const coreFrames = Math.min(DAC_CORE_FRAMES, availableCoreFrames);
+  const windowFrameCount = DAC_CONTEXT_FRAMES + coreFrames + DAC_CONTEXT_FRAMES;
+  const windowTokens = new Uint16Array(windowFrameCount * 12);
+  const leftPadding = DAC_CONTEXT_FRAMES - leftContext;
+  windowTokens.set(range.tokens, leftPadding * 12);
+
+  dacDecodeInProgress = true;
+  dacWaitingForMore = false;
+  const requestId = ++dacRequestId;
+  pendingDacDecodes.set(requestId, { coreFrames });
+  dacWorker.postMessage({
+    type: 'decode',
+    requestId,
+    codes: windowTokens,
+    frameCount: windowFrameCount,
+    coreFrames,
+  }, [windowTokens.buffer]);
+  updatePlaybackUi(decoder.status);
+}
+
+dacWorker.addEventListener('message', (event) => {
+  if (event.data?.type === 'prepared') {
+    dacPrepared = true;
+    elements.dacPrepareButton.disabled = true;
+    elements.dacPrepareButton.textContent = 'DAC models ready';
+    elements.dacStatus.textContent = event.data.decoderBackend === 'webgpu'
+      ? `Pinned DAC ${event.data.manifest.release} ${event.data.manifest.modelType} ready: WASM quantizer + WebGPU decoder.`
+      : `Pinned DAC ${event.data.manifest.release} ${event.data.manifest.modelType} ready with WASM decoder. ` +
+        `WebGPU unavailable: ${event.data.fallbackReason}`;
+    updatePlaybackUi(decoder.status);
+    if (playbackRequested) void pumpDacPlayback();
+  } else if (event.data?.type === 'model-progress') {
+    const percent = Math.floor(event.data.loaded * 100 / event.data.total);
+    elements.dacStatus.textContent =
+      `Downloading ${event.data.name}: ${percent}% (${(event.data.loaded / 1_048_576).toFixed(1)} / ${(event.data.total / 1_048_576).toFixed(1)} MiB).`;
+  } else if (event.data?.type === 'prepare-error') {
+    elements.dacPrepareButton.disabled = false;
+    elements.dacPrepareButton.textContent = 'Retry DAC preparation';
+    elements.dacStatus.textContent = `DAC preparation failed: ${event.data.message}`;
+  } else if (event.data?.type === 'decode-error') {
+    pendingDacDecodes.delete(event.data.requestId);
+    dacDecodeInProgress = false;
+    elements.dacStatus.textContent = `DAC decode failed: ${event.data.message}`;
+    updatePlaybackUi(decoder.status);
+  } else if (event.data?.type === 'decoded') {
+    const pending = pendingDacDecodes.get(event.data.requestId);
+    pendingDacDecodes.delete(event.data.requestId);
+    dacDecodeInProgress = false;
+    if (!pending || !playbackRequested) return;
+
+    const pcm = new Float32Array(event.data.pcm);
+    const cropStart = DAC_CONTEXT_FRAMES * 320;
+    const cropEnd = cropStart + pending.coreFrames * 320;
+    if (pcm.length < cropEnd) {
+      elements.dacStatus.textContent = 'DAC decoder returned fewer samples than expected.';
+      updatePlaybackUi(decoder.status);
+      return;
+    }
+    const coreDurationSeconds = pending.coreFrames * 320 / 16_000;
+    const realtimeFactor = coreDurationSeconds / (event.data.decodeMs / 1000);
+    elements.dacStatus.textContent =
+      `DAC ${event.data.decoderBackend.toUpperCase()} decode: ${realtimeFactor.toFixed(2)}× real time for the last block.`;
+
+    const buffer = dacAudioContext.createBuffer(1, cropEnd - cropStart, 16_000);
+    buffer.copyToChannel(pcm.subarray(cropStart, cropEnd), 0);
+    const source = dacAudioContext.createBufferSource();
+    source.buffer = buffer;
+    source.connect(dacAudioContext.destination);
+    const startAt = Math.max(dacAudioContext.currentTime + 0.04, dacScheduledUntil);
+    dacScheduledUntil = startAt + buffer.duration;
+    dacNextFrame += pending.coreFrames;
+    dacSources.add(source);
+    source.addEventListener('ended', () => {
+      dacSources.delete(source);
+      if (decoder.complete && dacNextFrame >= dacFrameTotal && dacSources.size === 0) {
+        playbackRequested = false;
+        dacFinished = true;
+      }
+      if (playbackRequested) void pumpDacPlayback();
+      updatePlaybackUi(decoder.status);
+    }, { once: true });
+    source.start(startAt);
+
+    if (dacScheduledUntil - dacAudioContext.currentTime < 4) {
+      void pumpDacPlayback();
+    } else {
+      clearTimeout(dacPumpTimer);
+      dacPumpTimer = setTimeout(() => void pumpDacPlayback(), 750);
+    }
+    updatePlaybackUi(decoder.status);
+  }
+});
+
+dacWorker.addEventListener('error', (event) => {
+  elements.dacStatus.textContent = `DAC decoder worker failed: ${event.message}`;
+});
+
 elements.startButton.addEventListener('click', () => {
   elements.startButton.disabled = true;
   void startCamera().catch((error) => {
@@ -541,8 +766,41 @@ elements.audioPlayer.addEventListener('timeupdate', () => {
     progressivePlaybackTime = elements.audioPlayer.currentTime;
   }
 });
-elements.playbackButton.addEventListener('click', () => {
+elements.playbackButton.addEventListener('click', async () => {
   playbackError = '';
+  if (decoder.status.format === 'SOUNDBOOK-5') {
+    if (playbackRequested) {
+      playbackRequested = false;
+      clearTimeout(dacPumpTimer);
+      if (dacAudioContext?.state === 'running') await dacAudioContext.suspend();
+      updatePlaybackUi(decoder.status);
+      return;
+    }
+    if (!dacPrepared) {
+      elements.dacStatus.textContent =
+        'Prepare the DAC decoder models before decoding this container.';
+      updatePlaybackUi(decoder.status);
+      return;
+    }
+    if (!decoder.status.audioAvailable) {
+      elements.dacStatus.textContent = 'Scan the first DAC page before starting playback.';
+      return;
+    }
+    if (dacFinished) {
+      dacNextFrame = 0;
+      dacScheduledUntil = 0;
+      dacFinished = false;
+    }
+    playbackRequested = true;
+    playbackMode = 'dac';
+    void pumpDacPlayback().catch((error) => {
+      playbackRequested = false;
+      elements.dacStatus.textContent = `DAC playback failed: ${error.message}`;
+      updatePlaybackUi(decoder.status);
+    });
+    updatePlaybackUi(decoder.status);
+    return;
+  }
   if (playbackRequested) {
     if (playbackMode === 'progressive' && Number.isFinite(elements.audioPlayer.currentTime)) {
       progressivePlaybackTime = elements.audioPlayer.currentTime;
@@ -614,6 +872,22 @@ elements.resetButton.addEventListener('click', () => {
   progressivePlaybackTime = 0;
   progressiveFinished = false;
   playbackError = '';
+  clearTimeout(dacPumpTimer);
+  for (const source of dacSources) source.stop();
+  dacSources.clear();
+  pendingDacDecodes.clear();
+  dacNextFrame = 0;
+  dacFrameTotal = 0;
+  dacFinished = false;
+  dacDecodeInProgress = false;
+  dacPumpStarting = false;
+  dacWaitingForMore = false;
+  dacScheduledUntil = 0;
+  if (dacAudioContext?.state === 'running') void dacAudioContext.suspend();
+  elements.dacPrepareButton.hidden = true;
+  elements.dacPrepareButton.disabled = true;
+  elements.dacPrepareButton.textContent = 'DAC models unavailable';
+  elements.dacStatus.textContent = 'DAC decoder models have not been prepared.';
   elements.audioPlayer.pause();
   elements.audioPlayer.removeAttribute('src');
   elements.audioPlayer.load();
@@ -625,10 +899,13 @@ elements.resetButton.addEventListener('click', () => {
 elements.downloadButton.addEventListener('click', () => {
   const bytes = decoder.result;
   if (!bytes) return;
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/ogg; codecs=opus' }));
+  const isDac = decoder.status.format === 'SOUNDBOOK-5';
+  const url = URL.createObjectURL(new Blob([bytes], {
+    type: isDac ? 'application/octet-stream' : 'audio/ogg; codecs=opus',
+  }));
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = 'soundbook.opus';
+  anchor.download = isDac ? 'soundbook.sbdac' : 'soundbook.opus';
   document.body.append(anchor);
   anchor.click();
   anchor.remove();
@@ -637,5 +914,90 @@ elements.downloadButton.addEventListener('click', () => {
 window.addEventListener('pagehide', () => {
   stopCamera();
   for (const url of audioObjectUrls) URL.revokeObjectURL(url);
+  for (const source of dacSources) source.stop();
+  if (dacAudioContext?.state !== 'closed') void dacAudioContext?.close();
 });
+
+async function prepareOfflineShell() {
+  if (!('serviceWorker' in navigator)) {
+    elements.offlineStatus.textContent =
+      'This browser does not support service workers, so offline preparation is unavailable.';
+    elements.offlineButton.disabled = true;
+    return;
+  }
+
+  elements.offlineButton.disabled = true;
+  elements.offlineStatus.textContent = 'Preparing the application shell and loaded assets…';
+  const registration = await navigator.serviceWorker.ready;
+  const urls = performance.getEntriesByType('resource')
+    .map((entry) => entry.name)
+    .filter((url) => url.startsWith(location.origin))
+    .concat(location.href);
+  const channel = new MessageChannel();
+  const result = await new Promise((resolve, reject) => {
+    channel.port1.onmessage = (event) => {
+      if (event.data?.type === 'soundbook-shell-ready') resolve();
+      else reject(new Error(event.data?.message || 'Offline preparation failed.'));
+    };
+    registration.active?.postMessage({
+      type: 'prepare-soundbook-shell',
+      urls,
+    }, [channel.port2]);
+  });
+  result;
+  elements.offlineButton.textContent = 'Offline app ready';
+  elements.offlineStatus.textContent =
+    'The application shell is prepared. Track playback data remains QR-only and is not cached.';
+}
+
+elements.dacPrepareButton.addEventListener('click', () => {
+ void (async () => {
+   elements.dacPrepareButton.disabled = true;
+   elements.dacPrepareButton.textContent = 'Preparing DAC models';
+   const storage = navigator.storage;
+   let storageNote = '';
+   if (storage?.estimate) {
+     const estimate = await storage.estimate();
+     const available = Math.max(0, (estimate.quota ?? 0) - (estimate.usage ?? 0));
+     storageNote = ` Browser storage has approximately ${(available / 1_048_576).toFixed(0)} MiB available.`;
+   }
+   if (storage?.persist) await storage.persist();
+   elements.dacStatus.textContent =
+     `Downloading and validating pinned DAC ONNX artifacts…${storageNote}`;
+   dacWorker.postMessage({
+     type: 'prepare',
+     baseUrl: '/murfile/soundbook/models/',
+   });
+ })().catch((error) => {
+   elements.dacPrepareButton.disabled = false;
+   elements.dacPrepareButton.textContent = 'Retry DAC preparation';
+   elements.dacStatus.textContent = `Could not prepare DAC storage: ${error.message}`;
+ });
+});
+
+elements.offlineButton.addEventListener('click', () => {
+  void prepareOfflineShell().catch((error) => {
+    elements.offlineButton.disabled = false;
+    elements.offlineButton.textContent = 'Retry offline preparation';
+    elements.offlineStatus.textContent = `Offline preparation failed: ${error.message}`;
+  });
+});
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/murfile/soundbook/sw.js')
+    .then(() => navigator.serviceWorker.ready)
+    .then(() => {
+      elements.offlineButton.disabled = false;
+      elements.offlineButton.textContent = 'Prepare offline app';
+      elements.offlineStatus.textContent =
+        'Prepare the application shell once, while online. QR track data is never sent or cached.';
+    })
+    .catch((error) => {
+      elements.offlineButton.disabled = true;
+      elements.offlineStatus.textContent = `Service worker unavailable: ${error.message}`;
+    });
+} else {
+  elements.offlineButton.disabled = true;
+  elements.offlineStatus.textContent = 'This browser does not support offline app preparation.';
+}
 renderStatus();

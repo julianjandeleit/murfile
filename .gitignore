@@ -1,7 +1,10 @@
 node_modules/
 dist/
 coverage/
+__pycache__/
+*.py[cod]
 .DS_Store
 *.tmp
 patch.json
 camera-test/
+compression-poc/

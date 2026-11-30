@@ -5,6 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#101216" />
     <meta name="description" content="Scan Soundbook QR pages and play the reconstructed audio locally." />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="/murfile/soundbook/manifest.webmanifest" />
+    <link rel="icon" href="/murfile/soundbook/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/murfile/soundbook/icon.svg" />
     <title>Soundbook Reader</title>
   </head>
   <body>
@@ -71,6 +76,13 @@
             <p id="audioStatus" class="status-detail">Scan pages in order; playback becomes available after the first complete Ogg page is recovered.</p>
             <button id="downloadButton" class="button button-download" type="button" disabled hidden>Download complete Ogg Opus book</button>
             <div class="local-note">Original Ogg Opus bytes are preserved. Playback waits for missing pages and complete Ogg pages; download is enabled after the original file is verified.</div>
+          </section>
+          <section class="panel">
+            <div class="panel-heading"><div><div class="eyebrow">OFFLINE</div><h2>Application</h2></div></div>
+            <button id="offlineButton" class="button button-secondary" type="button" disabled>Preparing offline app</button>
+            <p id="offlineStatus" class="status-detail">The application shell is being checked for offline use.</p>
+            <button id="dacPrepareButton" class="button button-secondary" type="button" disabled>Dac models unavailable</button>
+            <p id="dacStatus" class="status-detail">DAC decoder models have not been prepared.</p>
           </section>
           <p class="local-note">Camera frames, scanned fragments, and reconstructed audio remain on this device.</p>
         </aside>

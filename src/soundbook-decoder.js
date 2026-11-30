@@ -1,5 +1,10 @@
 import { FileDecoder, isMqrCandidate } from './decoder.js';
 import { mqrTransferId } from './mqr-protocol.js';
+import {
+  parseSoundbookDacContainer,
+  parseSoundbookDacHeader,
+  unpackSoundbookDacTokens,
+} from './soundbook-dac-format.js';
 import { parseSoundbookPageEnvelope } from './soundbook-transfer.js';
 
 function sameBookMetadata(a, b) {
@@ -25,7 +30,7 @@ async function sha256Hex(bytes) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** Reconstructs an Ogg Opus book from independent RaptorQ-coded MQR1 pages. */
+/** Reconstructs a Soundbook from independent RaptorQ-coded MQR1 pages. */
 export class SoundbookDecoder {
   #sessions = new Map();
   #completedTransfers = new Set();
@@ -33,6 +38,7 @@ export class SoundbookDecoder {
   #pages = new Map();
   #bookMetadata;
   #audioBytes;
+  #dacHeader;
 
   constructor() {
     this.reset();
@@ -46,6 +52,7 @@ export class SoundbookDecoder {
     this.#pages.clear();
     this.#bookMetadata = undefined;
     this.#audioBytes = undefined;
+    this.#dacHeader = undefined;
     this.fragmentsReceived = 0;
     this.duplicatesIgnored = 0;
     this.redundantFragments = 0;
@@ -58,6 +65,87 @@ export class SoundbookDecoder {
 
   get result() {
     return this.#audioBytes === undefined ? undefined : new Uint8Array(this.#audioBytes);
+  }
+
+  getDacTokenFrames(startFrame, maximumFrames) {
+    if (this.#bookMetadata?.format !== 'SOUNDBOOK-5') {
+      throw new Error('No DAC Soundbook is active.');
+    }
+    if (!Number.isSafeInteger(startFrame) || startFrame < 0 ||
+        !Number.isSafeInteger(maximumFrames) || maximumFrames < 1) {
+      throw new RangeError('DAC frame range must use a non-negative start and positive length.');
+    }
+
+    if (!this.#dacHeader) {
+      const headerBytes = this.#copyContiguousDacBytes(0, 104);
+      if (!headerBytes) return undefined;
+      this.#dacHeader = parseSoundbookDacHeader(headerBytes);
+    }
+    const header = this.#dacHeader;
+    const frameBits = header.codebookCount * header.bitsPerToken;
+    if (frameBits % 8 !== 0) {
+      throw new Error('Incremental DAC playback requires byte-aligned frame tokens.');
+    }
+    if (header.sampleRate !== 16_000 || header.frameRate !== 50 ||
+        header.codebookCount !== 12 || header.bitsPerToken !== 10) {
+      throw new Error('Incremental playback does not support this DAC profile.');
+    }
+
+    const bytesPerFrame = frameBits / 8;
+    const contiguousBytes = this.#contiguousDacByteLength();
+    const availableFrames = Math.min(
+      header.frameCount,
+      Math.floor(Math.max(0, contiguousBytes - 104) / bytesPerFrame),
+    );
+    if (startFrame >= availableFrames) return undefined;
+
+    const frameCount = Math.min(maximumFrames, availableFrames - startFrame);
+    const payload = this.#copyContiguousDacBytes(
+      104 + startFrame * bytesPerFrame,
+      frameCount * bytesPerFrame,
+    );
+    if (!payload) return undefined;
+    return {
+      header: { ...header },
+      startFrame,
+      frameCount,
+      tokens: unpackSoundbookDacTokens(payload, {
+        frameCount,
+        codebookCount: header.codebookCount,
+        bitsPerToken: header.bitsPerToken,
+      }),
+      bookComplete: this.complete,
+    };
+  }
+
+  #contiguousDacByteLength() {
+    const metadata = this.#bookMetadata;
+    let length = 0;
+    for (let index = 0; index < metadata.pageCount; index += 1) {
+      const chunk = this.#pages.get(index);
+      if (!chunk) break;
+      length += chunk.byteLength;
+      if (chunk.byteLength < metadata.chunkCapacity) break;
+    }
+    return Math.min(length, metadata.audioLength);
+  }
+
+  #copyContiguousDacBytes(offset, length) {
+    const metadata = this.#bookMetadata;
+    if (offset + length > this.#contiguousDacByteLength()) return undefined;
+    const bytes = new Uint8Array(length);
+    let written = 0;
+    while (written < length) {
+      const absoluteOffset = offset + written;
+      const pageIndex = Math.floor(absoluteOffset / metadata.chunkCapacity);
+      const pageOffset = absoluteOffset % metadata.chunkCapacity;
+      const chunk = this.#pages.get(pageIndex);
+      if (!chunk || pageOffset >= chunk.byteLength) return undefined;
+      const count = Math.min(length - written, chunk.byteLength - pageOffset);
+      bytes.set(chunk.subarray(pageOffset, pageOffset + count), written);
+      written += count;
+    }
+    return bytes;
   }
 
   get status() {
@@ -75,6 +163,7 @@ export class SoundbookDecoder {
     }));
     return {
       format: metadata?.format ?? null,
+      codec: metadata?.codec ?? null,
       bookId: metadata?.bookId ?? null,
       pageCount: metadata?.pageCount ?? null,
       completedPages: this.#pages.size,
@@ -86,8 +175,11 @@ export class SoundbookDecoder {
       duplicatesIgnored: this.duplicatesIgnored,
       redundantFragments: this.redundantFragments,
       invalidFrames: this.invalidFrames,
-      audioAvailable: (metadata?.format === 'SOUNDBOOK-3' || metadata?.format === 'SOUNDBOOK-4') &&
-        this.#pages.size > 0,
+      audioAvailable: (
+        metadata?.format === 'SOUNDBOOK-3' ||
+        metadata?.format === 'SOUNDBOOK-4' ||
+        metadata?.format === 'SOUNDBOOK-5'
+      ) && this.#pages.size > 0,
       audioDurationMicros: metadata?.durationMicros ?? null,
       audioBytes: this.complete ? this.#audioBytes.byteLength : null,
       complete: this.complete,
@@ -95,7 +187,9 @@ export class SoundbookDecoder {
   }
 
   async #acceptChunk(page) {
-    if (page.format !== 'SOUNDBOOK-3' && page.format !== 'SOUNDBOOK-4') {
+    if (page.format !== 'SOUNDBOOK-3' &&
+        page.format !== 'SOUNDBOOK-4' &&
+        page.format !== 'SOUNDBOOK-5') {
       throw new Error('MQR frame payload is not a supported Soundbook byte chunk.');
     }
     if (!this.#bookMetadata) {
@@ -141,6 +235,12 @@ export class SoundbookDecoder {
       }
       if (await sha256Hex(audio) !== page.audioSha256) {
         throw new Error('Soundbook audio SHA-256 integrity check failed; reset and scan the pages again.');
+      }
+      if (page.format === 'SOUNDBOOK-5') {
+        const container = parseSoundbookDacContainer(audio);
+        if (container.durationMicros !== page.durationMicros) {
+          throw new Error('Soundbook DAC duration does not match its page metadata.');
+        }
       }
       this.#pages.set(page.pageIndex, page.chunkBytes);
       this.#audioBytes = audio;

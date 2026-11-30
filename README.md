@@ -81,6 +81,23 @@ npm run cli:soundbook -- encode ~/Downloads/song_8k.opus \
 
 Soundbook validates complete Ogg Opus input, preserves every original byte, and generates page-sized RaptorQ blocks with per-page and whole-file integrity checks. The default profile plans about 23 pages for a 250 KB input. The browser reports page scanning progress, waits at missing pages during playback, and enables a complete-file download after verification.
 
+### DAC Soundbooks
+
+The optional DAC path uses the pinned Descript DAC 16 kHz release 0.0.5. Install the Python encoder dependencies from `requirements-dac.txt` and provide the official `weights_16khz.pth` file:
+
+```bash
+npm run encode:dac -- ./input.wav --weights ./weights_16khz.pth --out ./soundbook-output
+```
+
+To prepare the browser decoder graphs, install the export dependencies and export both graphs sequentially (one Python process per graph):
+
+```bash
+python3 -m pip install -r requirements-dac-export.txt
+npm run export:dac-onnx -- --weights ./weights_16khz.pth --out ./soundbook/web/public/models
+```
+
+The generated manifest contains the graph digests required by the player. The Soundbook reader downloads and verifies each graph before loading it in a Web Worker. It decodes verified contiguous frames locally and waits at missing page gaps. Graph export and target-device audio parity/performance still require validation before treating DAC playback as production-ready.
+
 ## Browser decoder
 
 ```bash

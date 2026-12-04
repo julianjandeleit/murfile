@@ -70,9 +70,9 @@ export function resolveSbacDacProfile(header) {
       codebookSize: 1024,
       latentChannels: 1024,
       quantizerInputType: 'int64',
-      coreFrames: 100,
+      coreFrames: 160,
       contextFrames: 20,
-      webgpuWindowFrames: 140,
+      webgpuWindowFrames: 200,
     };
   }
   throw new Error(`Unsupported SBAC profile: ${profileId}.`);

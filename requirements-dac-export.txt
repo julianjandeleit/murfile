@@ -1,2 +1,2 @@
 -r requirements-dac.txt
-onnx==1.17.0
+onnx==1.12.0

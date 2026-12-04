@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { FileDecoder, FileEncoder, decodeBase45, encodeBase45, parseMqrFrame } from '../src/index.js';
+import { FileDecoder, FileEncoder, decodeBase45, encodeBase45, parsePctFrame } from '../src/index.js';
 
 function equalBytes(actual, expected) {
   assert.deepEqual(Buffer.from(actual), Buffer.from(expected));
@@ -24,15 +24,15 @@ test('Base45 preserves binary data and spaces', () => {
   assert.equal(encodeBase45(Uint8Array.from([36])).includes(' '), true);
 });
 
-test('MQR frame parsing validates the transport checksum', () => {
+test('PCT frame parsing validates the transport checksum', () => {
   const frame = makeEncoder(randomBytes(128)).nextFragment();
-  const parsed = parseMqrFrame(frame);
+  const parsed = parsePctFrame(frame);
   assert.equal(parsed.transferId, '0123456789abcdef0123456789abcdef');
   assert.equal(parsed.symbolSize, 64);
 
   const last = frame.at(-1);
   const corrupted = `${frame.slice(0, -1)}${last === '0' ? '1' : '0'}`;
-  assert.throws(() => parseMqrFrame(corrupted), /checksum|Base45/);
+  assert.throws(() => parsePctFrame(corrupted), /checksum|Base45/);
 });
 
 test('FileDecoder reconstructs a file with any one grid symbol missing', () => {
@@ -68,12 +68,12 @@ test('FileDecoder reconstructs interleaved pages in any arrival order', () => {
   assert.deepEqual(decoder.status.missingPages, []);
 });
 
-test('FileDecoder counts duplicate and invalid MQR frames', () => {
+test('FileDecoder counts duplicate and invalid PCT frames', () => {
   const frame = makeEncoder(randomBytes(64)).nextFragment();
   const decoder = new FileDecoder();
   assert.equal(decoder.add(frame).kind, 'fragment');
   assert.equal(decoder.add(frame).kind, 'duplicate');
-  assert.equal(decoder.add('MQR1:not a frame').kind, 'invalid');
+  assert.equal(decoder.add('PCT1:not a frame').kind, 'invalid');
   assert.equal(decoder.status.duplicatesIgnored, 1);
   assert.equal(decoder.status.invalidFrames, 1);
 });

@@ -1,6 +1,6 @@
 import { encode } from 'fast-png';
 import QRCode from 'qrcode';
-import { base45Length, MQR_BINARY_OVERHEAD, MQR_PREFIX } from './mqr-protocol.js';
+import { base45Length, PCT_BINARY_OVERHEAD, PCT_PREFIX } from './pct-protocol.js';
 
 const QR_EC_LEVELS = { low: 'L', medium: 'M', quartile: 'Q', high: 'H' };
 
@@ -131,8 +131,8 @@ export function chooseSymbolSize(correction, requestedVersion) {
   let best = 0;
   while (low <= high) {
     const candidate = Math.floor(((low + high) / 2) / 8) * 8;
-    const textLength = MQR_PREFIX.length + base45Length(MQR_BINARY_OVERHEAD + candidate);
-    const probe = `${MQR_PREFIX}${'A'.repeat(textLength - MQR_PREFIX.length)}`;
+    const textLength = PCT_PREFIX.length + base45Length(PCT_BINARY_OVERHEAD + candidate);
+    const probe = `${PCT_PREFIX}${'A'.repeat(textLength - PCT_PREFIX.length)}`;
     try {
       qrModulesForFragment(probe, correction, requestedVersion);
       best = candidate;

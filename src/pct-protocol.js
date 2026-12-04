@@ -1,9 +1,9 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { Decoder as RaptorQDecoder, Encoder as RaptorQEncoder, EncodingPacket } from 'murfile/raptorq';
 
-export const MQR_PREFIX = 'MQR1:';
-export const MQR_HEADER_LENGTH = 76;
-export const MQR_BINARY_OVERHEAD = MQR_HEADER_LENGTH + 4 + 4;
+export const PCT_PREFIX = 'PCT1:';
+export const PCT_HEADER_LENGTH = 76;
+export const PCT_BINARY_OVERHEAD = PCT_HEADER_LENGTH + 4 + 4;
 const BASE45_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
 const BASE45_VALUES = new Map(Array.from(BASE45_ALPHABET, (character, index) => [character, index]));
 
@@ -102,7 +102,7 @@ function makeFrame({
   repairSymbols,
   packet,
 }) {
-  const header = new Uint8Array(MQR_HEADER_LENGTH);
+  const header = new Uint8Array(PCT_HEADER_LENGTH);
   header.set(transferId, 0);
   const view = new DataView(header.buffer);
   view.setBigUint64(16, BigInt(fileLength), false);
@@ -118,7 +118,7 @@ function makeFrame({
   body.set(header);
   body.set(packet, header.length);
   new DataView(body.buffer).setUint32(body.length - 4, crc32(body.subarray(0, body.length - 4)), false);
-  return `${MQR_PREFIX}${encodeBase45(body)}`;
+  return `${PCT_PREFIX}${encodeBase45(body)}`;
 }
 
 function distributePackets(packets, sourceSymbols, repairSymbols) {
@@ -149,27 +149,27 @@ function distributePackets(packets, sourceSymbols, repairSymbols) {
   return arranged;
 }
 
-export function parseMqrFrame(value) {
-  if (typeof value !== 'string' || !value.startsWith(MQR_PREFIX)) {
-    throw new TypeError('Frame does not use the MQR1 protocol.');
+export function parsePctFrame(value) {
+  if (typeof value !== 'string' || !value.startsWith(PCT_PREFIX)) {
+    throw new TypeError('Frame does not use the PCT1 protocol.');
   }
-  const bytes = decodeBase45(value.slice(MQR_PREFIX.length));
-  if (bytes.length < MQR_BINARY_OVERHEAD) throw new TypeError('MQR frame is truncated.');
+  const bytes = decodeBase45(value.slice(PCT_PREFIX.length));
+  if (bytes.length < PCT_BINARY_OVERHEAD) throw new TypeError('PCT frame is truncated.');
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const symbolSize = view.getUint16(72, false);
   const packetLength = symbolSize + 4;
-  if (symbolSize < 64 || bytes.length !== MQR_HEADER_LENGTH + packetLength + 4) {
-    throw new TypeError('MQR frame has an invalid symbol size.');
+  if (symbolSize < 64 || bytes.length !== PCT_HEADER_LENGTH + packetLength + 4) {
+    throw new TypeError('PCT frame has an invalid symbol size.');
   }
   const expectedCrc = view.getUint32(bytes.length - 4, false);
   if (crc32(bytes.subarray(0, bytes.length - 4)) !== expectedCrc) {
-    throw new TypeError('MQR frame checksum failed.');
+    throw new TypeError('PCT frame checksum failed.');
   }
 
   const fileLengthBig = view.getBigUint64(16, false);
   if (fileLengthBig > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new TypeError('MQR file length exceeds the safe integer range.');
+    throw new TypeError('PCT file length exceeds the safe integer range.');
   }
   const fileLength = Number(fileLengthBig);
   const pageIndex = view.getUint32(56, false);
@@ -183,14 +183,14 @@ export function parseMqrFrame(value) {
       chunkLength > chunkCapacity ||
       pageCount !== Math.max(1, Math.ceil(fileLength / chunkCapacity)) ||
       chunkLength !== Math.min(chunkCapacity, Math.max(0, fileLength - pageIndex * chunkCapacity))) {
-    throw new TypeError('MQR frame metadata is inconsistent.');
+    throw new TypeError('PCT frame metadata is inconsistent.');
   }
 
-  const packet = bytes.slice(MQR_HEADER_LENGTH, MQR_HEADER_LENGTH + packetLength);
+  const packet = bytes.slice(PCT_HEADER_LENGTH, PCT_HEADER_LENGTH + packetLength);
   const parsedPacket = EncodingPacket.deserialize(packet);
   if (parsedPacket.source_block_number() !== 0 ||
       parsedPacket.data().byteLength !== symbolSize) {
-    throw new TypeError('MQR RaptorQ packet does not match the frame metadata.');
+    throw new TypeError('PCT RaptorQ packet does not match the frame metadata.');
   }
 
   return {
@@ -234,7 +234,7 @@ export class FileEncoder {
     this.repairSymbols = repairSymbols;
     this.chunkCapacity = sourceSymbols * symbolSize;
     this.pageCount = Math.max(1, Math.ceil(data.byteLength / this.chunkCapacity));
-    if (this.pageCount > 0xffffffff) throw new RangeError('File requires too many MQR pages.');
+    if (this.pageCount > 0xffffffff) throw new RangeError('File requires too many PCT pages.');
     this.fileLength = data.byteLength;
     const fileSha256Bytes = sha256(data);
     this.fileSha256 = bytesToHex(fileSha256Bytes);
@@ -385,7 +385,7 @@ export class FileDecoder {
       ? []
       : Array.from({ length: pageCount }, (_, index) => index).filter((index) => !this.#pages.has(index));
     return {
-      mode: this.#transfer ? 'mqr1' : 'waiting',
+      mode: this.#transfer ? 'pct1' : 'waiting',
       complete: this.complete,
       progress: this.progress,
       fragmentsReceived: this.fragmentsReceived,
@@ -421,11 +421,11 @@ export class FileDecoder {
     const output = new Uint8Array(frame.fileLength);
     for (let pageIndex = 0; pageIndex < frame.pageCount; pageIndex += 1) {
       const pageBytes = pageIndex === frame.pageIndex ? page : this.#pages.get(pageIndex);
-      if (!pageBytes) throw new Error(`MQR page ${pageIndex + 1} is missing.`);
+      if (!pageBytes) throw new Error(`PCT page ${pageIndex + 1} is missing.`);
       output.set(pageBytes, pageIndex * frame.chunkCapacity);
     }
     if (bytesToHex(sha256(output)) !== frame.fileSha256) {
-      throw new Error('MQR file SHA-256 integrity check failed.');
+      throw new Error('PCT file SHA-256 integrity check failed.');
     }
     this.#pages.set(frame.pageIndex, page);
     this.#result = output;
@@ -434,17 +434,17 @@ export class FileDecoder {
 
   add(value) {
     const text = String(value ?? '').replace(/\r?\n$/, '');
-    if (!text.startsWith(MQR_PREFIX)) return { kind: 'ignored', status: this.status };
+    if (!text.startsWith(PCT_PREFIX)) return { kind: 'ignored', status: this.status };
 
     try {
-      const frame = parseMqrFrame(text);
+      const frame = parsePctFrame(text);
       if (this.complete) return { kind: 'complete', bytes: this.result, status: this.status };
       if (this.#pages.has(frame.pageIndex)) {
         this.redundantFragments += 1;
         return { kind: 'redundant', status: this.status };
       }
       if (this.#transfer && !sameTransfer(this.#transfer, frame)) {
-        throw new Error('Frame belongs to a different MQR transfer.');
+        throw new Error('Frame belongs to a different PCT transfer.');
       }
       const frameKey = `${frame.transferId}:${frame.pageIndex}:${frame.encodingSymbolId}`;
       if (this.#seen.has(frameKey)) {
@@ -490,11 +490,11 @@ export class FileDecoder {
   }
 }
 
-export function isMqrCandidate(value) {
-  return typeof value === 'string' && value.startsWith(MQR_PREFIX);
+export function isPctCandidate(value) {
+  return typeof value === 'string' && value.startsWith(PCT_PREFIX);
 }
 
-export function mqrTransferId(value) {
-  return parseMqrFrame(value).transferId;
+export function pctTransferId(value) {
+  return parsePctFrame(value).transferId;
 }
 

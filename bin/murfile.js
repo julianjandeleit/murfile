@@ -2,7 +2,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
-import { FileDecoder, FileEncoder, MQR_PREFIX } from '../src/index.js';
+import { FileDecoder, FileEncoder, PCT_PREFIX } from '../src/index.js';
 import {
   chooseSymbolSize,
   composeGridPage,
@@ -32,10 +32,10 @@ Encode options:
   --grid-gap <pixels>               Gap between QR codes (default: 24)
   --grid-padding <pixels>           Outer page margin (default: 48)
   --size <pixels>                   QR image side length (default: 512)
-  --format <format>                 both|png|mqr (default: both)
+  --format <format>                 both|png|pct (default: both)
   --force                           Allow writing into a non-empty output directory
 
-Decode reads MQR1 text frames; it does not decode image files.
+Decode reads PCT1 text frames; it does not decode image files.
 `;
 }
 
@@ -110,7 +110,7 @@ async function encodeCommand(inputPath, options) {
     throw new Error('--correction must be low, medium, quartile or high.');
   }
   const format = options.format ?? 'both';
-  if (!['both', 'png', 'mqr'].includes(format)) throw new Error('--format must be both, png or mqr.');
+  if (!['both', 'png', 'pct'].includes(format)) throw new Error('--format must be both, png or pct.');
   const gap = options.grid_gap === undefined ? 24 : nonNegativeInteger(options.grid_gap, '--grid-gap');
   const padding = options.grid_padding === undefined
     ? 48
@@ -136,12 +136,12 @@ async function encodeCommand(inputPath, options) {
       const modules = qrModulesForFragment(frame, correction, qrVersion);
       if (firstModules === undefined) firstModules = modules;
       const stem = `page-${String(pageIndex + 1).padStart(pageDigits, '0')}-frame-${String(frameIndex + 1).padStart(frameDigits, '0')}`;
-      if (format !== 'png') await writeFile(join(outputDirectory, `${stem}.mqr.txt`), `${frame}\n`, 'utf8');
-      if (format !== 'mqr') {
+      if (format !== 'png') await writeFile(join(outputDirectory, `${stem}.pct.txt`), `${frame}\n`, 'utf8');
+      if (format !== 'pct') {
         pageImages.push(renderQrFragment(frame, { size, correction, version: qrVersion }));
       }
     }
-    if (format !== 'mqr') {
+    if (format !== 'pct') {
       const page = composeGridPage(pageImages, {
         size,
         columns: grid.columns,
@@ -155,7 +155,7 @@ async function encodeCommand(inputPath, options) {
   }
 
   const manifest = {
-    format: 'MQR1',
+    format: 'PCT1',
     protocol: 'RaptorQ RFC 6330 + Base45 RFC 9285',
     originalFilename: basename(inputPath),
     originalSize: input.byteLength,
@@ -194,7 +194,7 @@ async function collectFiles(path) {
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     const fullPath = join(absolute, entry.name);
     if (entry.isDirectory()) files.push(...await collectFiles(fullPath));
-    else if (entry.isFile() && /\.(?:mqr|txt)$/i.test(entry.name)) files.push(fullPath);
+    else if (entry.isFile() && /\.(?:pct|txt)$/i.test(entry.name)) files.push(fullPath);
   }
   return files;
 }
@@ -223,7 +223,7 @@ async function collectDecoder(inputPath) {
   let totalCandidates = 0;
   const sources = await readInputs(inputPath);
   for (const source of sources) {
-    const frames = source.text.split(/\r?\n/).filter((line) => line.startsWith(MQR_PREFIX));
+    const frames = source.text.split(/\r?\n/).filter((line) => line.startsWith(PCT_PREFIX));
     totalCandidates += frames.length;
     decoder.addMany(frames);
   }
@@ -249,10 +249,10 @@ async function decodeCommand(inputPath, options) {
   const status = decoder.status;
   if (!decoder.complete) {
     throw new Error(
-      `Incomplete MQR transfer: ${status.fragmentsReceived} accepted frames, ` +
+      `Incomplete PCT transfer: ${status.fragmentsReceived} accepted frames, ` +
       `${status.progress.toFixed(3)} progress, ${status.invalidFrames} invalid frames. ` +
       `Missing pages: ${status.missingPages.map((index) => index + 1).join(', ') || 'none known'}. ` +
-      `Collected ${totalCandidates} MQR frames.`,
+      `Collected ${totalCandidates} PCT frames.`,
     );
   }
   const bytes = decoder.result;
@@ -269,7 +269,7 @@ async function inspectCommand(inputPath, options) {
   const report = {
     input: inputPath,
     sourceFiles: sources.length,
-    mqrFramesRead: totalCandidates,
+    pctFramesRead: totalCandidates,
     mode: status.mode,
     complete: status.complete,
     progress: status.progress,
@@ -289,7 +289,7 @@ async function inspectCommand(inputPath, options) {
     return;
   }
   console.log(`Input:              ${report.input}`);
-  console.log(`MQR frames:         ${report.mqrFramesRead}`);
+  console.log(`PCT frames:         ${report.pctFramesRead}`);
   console.log(`Complete:           ${report.complete ? 'yes' : 'no'}`);
   console.log(`Progress:           ${(report.progress * 100).toFixed(1)} %`);
   console.log(`Accepted frames:    ${report.acceptedFrames}`);

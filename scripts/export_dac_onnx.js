@@ -2,17 +2,19 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const MODEL_SHA256 = '95ab7176b67137d4d4c6c54b8d6ef3cea797faec228cb03ad084badcad570b4d';
+const MODEL_44K_SHA256 = '6128ebff483a41422b0164d079a3773b0d8d82e64c4293d775994cbf8baf913a';
+const MODEL_16K_SHA256 = '95ab7176b67137d4d4c6c54b8d6ef3cea797faec228cb03ad084badcad570b4d';
+const MODEL_REVISION = 'c1bc521685adf9cfe247bc39a5ca58917eda1ac4';
 
 function parseArgs(argv) {
   const options = {};
   for (let index = 0; index < argv.length; index += 1) {
     const name = argv[index];
-    if (!['--weights', '--out', '--python', '--frame-count'].includes(name)) {
+    if (!['--weights', '--out', '--python', '--frame-count', '--sample-rate'].includes(name)) {
       throw new Error(`Unknown option: ${name}`);
     }
     const value = argv[index + 1];
@@ -21,7 +23,7 @@ function parseArgs(argv) {
     index += 1;
   }
   if (!options.weights || !options.out) {
-    throw new Error('Usage: npm run export:dac-onnx -- --weights <weights_16khz.pth> --out <directory>');
+    throw new Error('Usage: npm run export:dac-onnx -- --weights <checkpoint-file-or-model-directory> --out <directory> [--sample-rate 16000|44100] [--python <executable>]');
   }
   return options;
 }
@@ -47,42 +49,75 @@ async function main() {
   const output = resolve(options.out);
   const python = options.python ?? process.env.PYTHON ?? 'python3';
   const frameCount = options.frame_count ?? '32';
+  const sampleRate = Number(options.sample_rate ?? '16000');
+  if (![16000, 44100].includes(sampleRate)) {
+    throw new Error('--sample-rate must be 16000 or 44100.');
+  }
+
   const script = fileURLToPath(new URL('./export_dac_onnx.py', import.meta.url));
   await mkdir(output, { recursive: true });
+
+  const is16k = sampleRate === 16000;
+  const modelSha256 = is16k ? MODEL_16K_SHA256 : MODEL_44K_SHA256;
+  const weightsPath = is16k ? weights : join(weights, 'model.safetensors');
+  if (await sha256File(weightsPath) !== modelSha256) {
+    throw new Error(`DAC weights do not match the pinned ${is16k ? '16 kHz 0.0.5' : '44.1 kHz Hugging Face'} model.`);
+  }
 
   for (const component of ['quantizer', 'decoder']) {
     runPython(python, script, [
       '--weights', weights,
       '--out', output,
       '--component', component,
+      '--sample-rate', String(sampleRate),
       '--frame-count', frameCount,
     ]);
   }
 
-  const quantizerPath = resolve(output, 'dac_16k_quantizer.onnx');
-  const decoderPath = resolve(output, 'dac_16k_decoder.onnx');
-  const manifest = {
+  const prefix = is16k ? 'dac_16k' : 'dac_44khz';
+  const quantizerPath = join(output, `${prefix}_quantizer.onnx`);
+  const decoderPath = join(output, `${prefix}_decoder.onnx`);
+  const profile = is16k ? {
     model: 'descript-audio-codec',
     release: '0.0.5',
     modelType: '16khz',
-    weightsSha256: MODEL_SHA256,
-    quantizerSha256: await sha256File(quantizerPath),
-    decoderSha256: await sha256File(decoderPath),
     sampleRate: 16_000,
     hopLength: 320,
     frameRate: 50,
+    frameRateNumerator: 16_000,
+    frameRateDenominator: 320,
     codebookCount: 12,
     codebookSize: 1024,
     latentChannels: 1024,
+    quantizerInputType: 'int64',
+  } : {
+    model: 'descript/dac_44khz',
+    release: MODEL_REVISION,
+    modelType: '44.1khz',
+    sampleRate: 44_100,
+    hopLength: 512,
+    frameRate: 86,
+    frameRateNumerator: 44_100,
+    frameRateDenominator: 512,
+    codebookCount: 9,
+    codebookSize: 1024,
+    latentChannels: 1024,
+    quantizerInputType: 'int32',
+  };
+  const manifest = {
+    ...profile,
+    weightsSha256: modelSha256,
+    quantizerSha256: await sha256File(quantizerPath),
+    decoderSha256: await sha256File(decoderPath),
     exportFrameCount: Number(frameCount),
     opset: 17,
   };
   await writeFile(
-    resolve(output, 'dac_16k_manifest.json'),
+    join(output, `${prefix}_manifest.json`),
     `${JSON.stringify(manifest, null, 2)}\n`,
     'utf8',
   );
-  console.log(`DAC ONNX artifacts and verified manifest written to ${output}`);
+  console.log(`DAC ${profile.modelType} ONNX artifacts and verified manifest written to ${output}`);
 }
 
 main().catch((error) => {

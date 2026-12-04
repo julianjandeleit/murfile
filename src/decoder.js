@@ -1,1 +1,1 @@
-export { FileDecoder, isMqrCandidate } from './mqr-protocol.js';
+export { FileDecoder, isPctCandidate } from './pct-protocol.js';

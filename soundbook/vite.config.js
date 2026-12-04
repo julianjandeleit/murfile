@@ -1,4 +1,5 @@
 import { defineConfig } from 'vite';
+import basicSsl from '@vitejs/plugin-basic-ssl';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -6,11 +7,15 @@ const soundbookRoot = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(soundbookRoot, '..');
 
 export default defineConfig({
+  plugins: [basicSsl()],
   root: resolve(soundbookRoot, 'web'),
   base: '/murfile/soundbook/',
   build: {
     outDir: resolve(projectRoot, 'dist/soundbook'),
     emptyOutDir: true,
+  },
+  optimizeDeps: {
+    exclude: ['onnxruntime-web'],
   },
   resolve: {
     conditions: ['zbar-inlined', 'module', 'browser'],

@@ -1,11 +1,13 @@
-import { FileDecoder, isMqrCandidate } from './decoder.js';
-import { mqrTransferId } from './mqr-protocol.js';
+import { FileDecoder, isPctCandidate } from './decoder.js';
+import { pctTransferId } from './pct-protocol.js';
 import {
-  parseSoundbookDacContainer,
-  parseSoundbookDacHeader,
-  unpackSoundbookDacTokens,
-} from './soundbook-dac-format.js';
-import { parseSoundbookPageEnvelope } from './soundbook-transfer.js';
+  parseSbacContainer,
+  parseSbacHeader,
+  unpackSoundbookDacTokenRange,
+  validateSbacV1Profile,
+  SBAC_HEADER_LENGTH,
+} from './sbac-format.js';
+import { parseCsaPageEnvelope } from './soundbook-transfer.js';
 
 function sameBookMetadata(a, b) {
   return a.bookId === b.bookId &&
@@ -15,6 +17,7 @@ function sameBookMetadata(a, b) {
     a.chunkCapacity === b.chunkCapacity &&
     a.durationMicros === b.durationMicros &&
     a.codec === b.codec &&
+    a.codecId === b.codecId &&
     a.audioSha256 === b.audioSha256;
 }
 
@@ -30,7 +33,7 @@ async function sha256Hex(bytes) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** Reconstructs a Soundbook from independent RaptorQ-coded MQR1 pages. */
+/** Reconstructs a Soundbook from independent RaptorQ-coded PCT1 pages. */
 export class SoundbookDecoder {
   #sessions = new Map();
   #completedTransfers = new Set();
@@ -68,8 +71,9 @@ export class SoundbookDecoder {
   }
 
   getDacTokenFrames(startFrame, maximumFrames) {
-    if (this.#bookMetadata?.format !== 'SOUNDBOOK-5') {
-      throw new Error('No DAC Soundbook is active.');
+    if (this.#bookMetadata?.format !== 'CSA' ||
+        this.#bookMetadata.codec !== 'sbac-container') {
+      throw new Error('No SBAC audio book is active.');
     }
     if (!Number.isSafeInteger(startFrame) || startFrame < 0 ||
         !Number.isSafeInteger(maximumFrames) || maximumFrames < 1) {
@@ -77,39 +81,39 @@ export class SoundbookDecoder {
     }
 
     if (!this.#dacHeader) {
-      const headerBytes = this.#copyContiguousDacBytes(0, 104);
+      const fixedHeader = this.#copyContiguousDacBytes(0, SBAC_HEADER_LENGTH);
+      if (!fixedHeader) return undefined;
+      const headerLength = new DataView(fixedHeader.buffer).getUint16(6, false);
+      const headerBytes = this.#copyContiguousDacBytes(0, headerLength);
       if (!headerBytes) return undefined;
-      this.#dacHeader = parseSoundbookDacHeader(headerBytes);
+      this.#dacHeader = parseSbacHeader(headerBytes);
     }
     const header = this.#dacHeader;
+    validateSbacV1Profile(header);
     const frameBits = header.codebookCount * header.bitsPerToken;
-    if (frameBits % 8 !== 0) {
-      throw new Error('Incremental DAC playback requires byte-aligned frame tokens.');
-    }
-    if (header.sampleRate !== 16_000 || header.frameRate !== 50 ||
-        header.codebookCount !== 12 || header.bitsPerToken !== 10) {
-      throw new Error('Incremental playback does not support this DAC profile.');
-    }
-
-    const bytesPerFrame = frameBits / 8;
     const contiguousBytes = this.#contiguousDacByteLength();
     const availableFrames = Math.min(
       header.frameCount,
-      Math.floor(Math.max(0, contiguousBytes - 104) / bytesPerFrame),
+      Math.floor(Math.max(0, contiguousBytes - header.headerLength) * 8 / frameBits),
     );
     if (startFrame >= availableFrames) return undefined;
 
     const frameCount = Math.min(maximumFrames, availableFrames - startFrame);
+    const firstBit = startFrame * frameBits;
+    const byteOffset = Math.floor(firstBit / 8);
+    const leadingBits = firstBit % 8;
+    const byteLength = Math.ceil((leadingBits + frameCount * frameBits) / 8);
     const payload = this.#copyContiguousDacBytes(
-      104 + startFrame * bytesPerFrame,
-      frameCount * bytesPerFrame,
+      header.headerLength + byteOffset,
+      byteLength,
     );
     if (!payload) return undefined;
     return {
       header: { ...header },
       startFrame,
       frameCount,
-      tokens: unpackSoundbookDacTokens(payload, {
+      tokens: unpackSoundbookDacTokenRange(payload, {
+        startFrame,
         frameCount,
         codebookCount: header.codebookCount,
         bitsPerToken: header.bitsPerToken,
@@ -164,6 +168,7 @@ export class SoundbookDecoder {
     return {
       format: metadata?.format ?? null,
       codec: metadata?.codec ?? null,
+      codecId: metadata?.codecId ?? null,
       bookId: metadata?.bookId ?? null,
       pageCount: metadata?.pageCount ?? null,
       completedPages: this.#pages.size,
@@ -175,11 +180,9 @@ export class SoundbookDecoder {
       duplicatesIgnored: this.duplicatesIgnored,
       redundantFragments: this.redundantFragments,
       invalidFrames: this.invalidFrames,
-      audioAvailable: (
-        metadata?.format === 'SOUNDBOOK-3' ||
-        metadata?.format === 'SOUNDBOOK-4' ||
-        metadata?.format === 'SOUNDBOOK-5'
-      ) && this.#pages.size > 0,
+      audioAvailable: metadata?.format === 'CSA' &&
+        metadata?.codec === 'sbac-container' &&
+        this.#pages.size > 0,
       audioDurationMicros: metadata?.durationMicros ?? null,
       audioBytes: this.complete ? this.#audioBytes.byteLength : null,
       complete: this.complete,
@@ -187,10 +190,8 @@ export class SoundbookDecoder {
   }
 
   async #acceptChunk(page) {
-    if (page.format !== 'SOUNDBOOK-3' &&
-        page.format !== 'SOUNDBOOK-4' &&
-        page.format !== 'SOUNDBOOK-5') {
-      throw new Error('MQR frame payload is not a supported Soundbook byte chunk.');
+    if (page.format !== 'CSA') {
+      throw new Error('PCT1 payload is not a CSA page.');
     }
     if (!this.#bookMetadata) {
       this.#bookMetadata = {
@@ -201,6 +202,7 @@ export class SoundbookDecoder {
         chunkCapacity: page.chunkCapacity,
         durationMicros: page.durationMicros,
         codec: page.codec,
+        codecId: page.codecId,
         audioSha256: page.audioSha256,
       };
     } else if (!sameBookMetadata(this.#bookMetadata, page)) {
@@ -236,8 +238,8 @@ export class SoundbookDecoder {
       if (await sha256Hex(audio) !== page.audioSha256) {
         throw new Error('Soundbook audio SHA-256 integrity check failed; reset and scan the pages again.');
       }
-      if (page.format === 'SOUNDBOOK-5') {
-        const container = parseSoundbookDacContainer(audio);
+      if (page.format === 'CSA' && page.codec === 'sbac-container') {
+        const container = parseSbacContainer(audio);
         if (container.durationMicros !== page.durationMicros) {
           throw new Error('Soundbook DAC duration does not match its page metadata.');
         }
@@ -269,14 +271,14 @@ export class SoundbookDecoder {
 
   async add(fragment) {
     const text = String(fragment ?? '').replace(/\r?\n$/, '');
-    if (!isMqrCandidate(text)) {
+    if (!isPctCandidate(text)) {
       this.invalidFrames += 1;
-      return { kind: 'invalid', message: 'Soundbook requires an MQR1 frame.', status: this.status };
+      return { kind: 'invalid', message: 'Soundbook requires an PCT1 frame.', status: this.status };
     }
     if (this.complete) return { kind: 'book-complete', audioBytes: this.result, status: this.status };
 
     try {
-      const transferId = mqrTransferId(text);
+      const transferId = pctTransferId(text);
       if (this.#seenFrames.has(text)) {
         this.duplicatesIgnored += 1;
         return { kind: 'duplicate', status: this.status };
@@ -308,8 +310,8 @@ export class SoundbookDecoder {
       session.decoder.reset();
       this.#sessions.delete(transferId);
       this.#completedTransfers.add(transferId);
-      const page = parseSoundbookPageEnvelope(payload);
-      if (!page) throw new Error('Completed MQR block is not a Soundbook byte chunk.');
+      const page = parseCsaPageEnvelope(payload);
+      if (!page) throw new Error('Completed PCT1 block is not a CSA page.');
       return await this.#acceptChunk(page);
     } catch (error) {
       this.invalidFrames += 1;

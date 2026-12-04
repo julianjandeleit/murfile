@@ -71,11 +71,15 @@
 
           <section class="panel">
             <div class="panel-heading"><div><div class="eyebrow">PLAYBACK</div><h2>Reconstructed audio</h2></div></div>
-            <audio id="audioPlayer" preload="none" hidden></audio>
+            <label class="sbac-upload" for="sbacFileInput">Open an SBAC container
+              <input id="sbacFileInput" type="file" accept=".sbac,.dac,application/octet-stream" />
+            </label>
+            <p id="sbacStatus" class="status-detail">You can play a local .sbac file or scan its QR pages.</p>
+            <button id="uploadedPlaybackButton" class="button button-download" type="button" disabled hidden>Play uploaded SBAC</button>
             <button id="playbackButton" class="button button-download" type="button" disabled hidden>Play audio</button>
-            <p id="audioStatus" class="status-detail">Scan pages in order; playback becomes available after the first complete Ogg page is recovered.</p>
-            <button id="downloadButton" class="button button-download" type="button" disabled hidden>Download complete Ogg Opus book</button>
-            <div class="local-note">Original Ogg Opus bytes are preserved. Playback waits for missing pages and complete Ogg pages; download is enabled after the original file is verified.</div>
+            <p id="audioStatus" class="status-detail">Scan PCT1 frames containing CSA pages to reconstruct audio.</p>
+            <button id="downloadButton" class="button button-download" type="button" disabled hidden>Download complete CSA media object</button>
+            <div class="local-note">SBAC files decode locally in the browser; uploaded files and reconstructed media are not sent to a server.</div>
           </section>
           <section class="panel">
             <div class="panel-heading"><div><div class="eyebrow">OFFLINE</div><h2>Application</h2></div></div>

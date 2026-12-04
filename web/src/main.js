@@ -129,7 +129,7 @@ function resetSession() {
   elements.resultContent.hidden = true;
   elements.filenameInput.value = 'recovered.bin';
   elements.downloadButton.disabled = true;
-  setTransferState('Warte auf MQR1-Frames', 'Richte die Kamera auf einen MQR1-QR-Code.');
+  setTransferState('Warte auf PCT1-Frames', 'Richte die Kamera auf einen PCT1-QR-Code.');
   renderCounters();
 }
 
@@ -276,7 +276,7 @@ async function showCompletedFile(bytes) {
   elements.fileSize.textContent = formatBytes(completedFile.byteLength);
   elements.filenameInput.value = 'recovered.bin';
   elements.hashValue.textContent = 'SHA-256 wird berechnet …';
-  setTransferState('Datei vollständig rekonstruiert', `${formatBytes(completedFile.byteLength)} bytegenau aus MQR1 rekonstruiert.`, 'complete');
+  setTransferState('Datei vollständig rekonstruiert', `${formatBytes(completedFile.byteLength)} bytegenau aus PCT1 rekonstruiert.`, 'complete');
   addEvent(`Datei rekonstruiert (${formatBytes(completedFile.byteLength)}).`, 'success');
   try {
     const actualHash = await sha256Hex(completedFile);
@@ -306,8 +306,8 @@ function handleQrTexts(texts) {
       const detail = result.status.pageCount !== null
         ? `${result.status.completedPages}/${result.status.pageCount} Seiten vollständig · ${progress} %`
         : `${result.status.fragmentsReceived} Fragmente · ${progress} % Decodierfortschritt`;
-      setTransferState('MQR1-Frames werden gesammelt', detail, 'receiving');
-      addEvent(`MQR1-Frame empfangen (${result.status.fragmentsReceived}).`, 'normal');
+      setTransferState('PCT1-Frames werden gesammelt', detail, 'receiving');
+      addEvent(`PCT1-Frame empfangen (${result.status.fragmentsReceived}).`, 'normal');
     } else if (result.kind === 'page-complete') {
       setTransferState(
         'Seite rekonstruiert',
@@ -318,8 +318,8 @@ function handleQrTexts(texts) {
     } else if (result.kind === 'redundant' || result.kind === 'duplicate' || result.kind === 'duplicate-page') {
       // Repeated camera detections and already completed pages are expected.
     } else if (result.kind === 'invalid') {
-      addEvent(`MQR1-Frame verworfen: ${result.message}`, 'warning');
-      if (!session.complete) setTransferState('Ungültiger MQR1-Frame', result.message, 'error');
+      addEvent(`PCT1-Frame verworfen: ${result.message}`, 'warning');
+      if (!session.complete) setTransferState('Ungültiger PCT1-Frame', result.message, 'error');
     } else if (result.kind === 'complete' && result.bytes) {
       void showCompletedFile(result.bytes);
     }

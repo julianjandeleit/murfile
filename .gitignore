@@ -8,3 +8,20 @@ __pycache__/
 patch.json
 camera-test/
 compression-poc/
+
+# Local Python environments
+.venv/
+venv/
+
+# Local audio inputs and downloaded DAC checkpoints
+/data/
+/dac_44khz/
+/weights_16khz.pth
+
+# Generated browser decoder models
+/soundbook/web/public/models/
+
+# Generated Soundbook containers and QR frames
+*.sbac
+*.pct.txt
+/soundbook-output*/

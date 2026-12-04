@@ -1,49 +1,63 @@
-import { scanImageDataWithoutCache } from '../../../src/browser/zbar-scanner.js';
+import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
+import zxingReaderWasmUrl from 'zxing-wasm/reader/zxing_reader.wasm?url';
+
+prepareZXingModule({
+  overrides: {
+    locateFile(path, prefix) {
+      return path.endsWith('.wasm') ? zxingReaderWasmUrl : prefix + path;
+    },
+  },
+});
+
+const scanCanvas = new OffscreenCanvas(1, 1);
+const scanContext = scanCanvas.getContext('2d', { willReadFrequently: true });
 
 self.addEventListener('message', async (event) => {
   const message = event.data;
   if (message?.type !== 'scan-frame') return;
 
+  const bitmap = message.bitmap;
   try {
-    const { width, height, pixels, frameId } = message;
-    const imageData = new ImageData(new Uint8ClampedArray(pixels), width, height);
-    const scanStartedAt = performance.now();
-    const symbols = await scanImageDataWithoutCache(imageData);
-    const scanDurationMs = performance.now() - scanStartedAt;
-    const qrSymbols = symbols.filter((symbol) => /qr/i.test(symbol.typeName || ''));
-    const texts = [];
-    const symbolSides = qrSymbols
-      .map((symbol) => {
-        if (!Array.isArray(symbol.points) || symbol.points.length < 3) return 0;
-        const xs = symbol.points.map((point) => point.x);
-        const ys = symbol.points.map((point) => point.y);
-        return Math.min(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
-      })
-      .filter((side) => Number.isFinite(side) && side > 0);
-
-    const textDecodeStartedAt = performance.now();
-    for (const symbol of qrSymbols) {
-      try {
-        const text = symbol.decode();
-        if (typeof text === 'string' && text.length > 0) texts.push(text);
-      } catch {
-        // Ignore one unreadable symbol without discarding other QR results.
-      }
+    if (!bitmap || !scanContext) {
+      throw new Error('QR scanner could not access the transferred camera image.');
     }
-    const textDecodeDurationMs = performance.now() - textDecodeStartedAt;
+
+    const width = bitmap.width;
+    const height = bitmap.height;
+    const prepStartedAt = performance.now();
+    if (scanCanvas.width !== width || scanCanvas.height !== height) {
+      scanCanvas.width = width;
+      scanCanvas.height = height;
+    }
+    scanContext.drawImage(bitmap, 0, 0);
+    const imageData = scanContext.getImageData(0, 0, width, height);
+    const prepDurationMs = performance.now() - prepStartedAt;
+
+    const scanStartedAt = performance.now();
+    const results = await readBarcodes(imageData, {
+      formats: ['QRCode'],
+      maxNumberOfSymbols: 9,
+      textMode: 'Plain',
+      tryHarder: true,
+      tryRotate: false,
+      tryInvert: false,
+      tryDownscale: true,
+    });
+    const scanDurationMs = performance.now() - scanStartedAt;
+    const texts = results
+      .filter((result) => !result.error && typeof result.text === 'string' && result.text.length > 0)
+      .map((result) => result.text);
 
     self.postMessage({
       type: 'scan-result',
-      frameId,
+      frameId: message.frameId,
       scanWidth: width,
       scanHeight: height,
       sourceWidth: message.sourceWidth,
-      isHighResolutionProbe: message.isHighResolutionProbe,
       captureDurationMs: message.captureDurationMs,
+      prepDurationMs,
       scanDurationMs,
-      textDecodeDurationMs,
-      totalSymbols: qrSymbols.length,
-      smallestSymbolSide: symbolSides.length ? Math.min(...symbolSides) : 0,
+      totalSymbols: results.length,
       texts,
     });
   } catch (error) {
@@ -51,8 +65,9 @@ self.addEventListener('message', async (event) => {
       type: 'scan-error',
       frameId: message.frameId,
       sourceWidth: message.sourceWidth,
-      isHighResolutionProbe: message.isHighResolutionProbe,
       message: error instanceof Error ? error.message : String(error),
     });
+  } finally {
+    bitmap?.close();
   }
 });

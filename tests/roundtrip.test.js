@@ -7,7 +7,7 @@ function hash(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-test('2.1 MB application-size byte-exact MQR1 roundtrip', { timeout: 120_000 }, () => {
+test('2.1 MB application-size byte-exact PCT1 roundtrip', { timeout: 120_000 }, () => {
   const original = randomBytes(2_100_000);
   const encoder = new FileEncoder(original, {
     symbolSize: 512,

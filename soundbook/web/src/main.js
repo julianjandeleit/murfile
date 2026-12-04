@@ -534,10 +534,16 @@ dacWorker.addEventListener('message', (event) => {
     dacPreparedProfileId = event.data.profileId;
     elements.dacPrepareButton.disabled = true;
     elements.dacPrepareButton.textContent = 'DAC models ready';
-    elements.dacStatus.textContent = event.data.decoderBackend === 'webgpu'
-      ? `Pinned DAC ${event.data.manifest.release} ${event.data.manifest.modelType} ready: WASM quantizer + WebGPU decoder.`
-      : `Pinned DAC ${event.data.manifest.release} ${event.data.manifest.modelType} ready with WASM decoder. ` +
-        `WebGPU unavailable: ${event.data.fallbackReason}`;
+    const quantizerLabel = `${(event.data.quantizerBackend ?? 'wasm').toUpperCase()} quantizer`;
+    const decoderLabel = `${event.data.decoderBackend.toUpperCase()} decoder`;
+    elements.dacStatus.textContent =
+      `Pinned DAC ${event.data.manifest.release} ${event.data.manifest.modelType} ready: ${quantizerLabel} + ${decoderLabel}.` +
+      (event.data.quantizerFallbackReason
+        ? ` Quantizer fallback: ${event.data.quantizerFallbackReason}`
+        : '') +
+      (event.data.decoderBackend === 'wasm'
+        ? ` WebGPU decoder unavailable: ${event.data.fallbackReason}`
+        : '');
     updateUploadedDacUi();
     updatePlaybackUi(decoder.status);
     if (playbackRequested) void pumpDacPlayback();
@@ -586,7 +592,7 @@ dacWorker.addEventListener('message', (event) => {
     const coreDurationSeconds = coreSamples / pending.sampleRate;
     const realtimeFactor = coreDurationSeconds / (event.data.decodeMs / 1000);
     elements.dacStatus.textContent =
-      `DAC ${event.data.decoderBackend.toUpperCase()}: ${realtimeFactor.toFixed(2)}× real time. ` +
+      `DAC ${(event.data.quantizerBackend ?? 'wasm').toUpperCase()} quantizer + ${event.data.decoderBackend.toUpperCase()} decoder: ${realtimeFactor.toFixed(2)}× real time. ` +
       `Tensor: ${event.data.tensorMs.toFixed(0)} ms; ` +
       `quantizer: ${event.data.quantizerMs.toFixed(0)} ms; ` +
       `decoder: ${event.data.decoderMs.toFixed(0)} ms.`;

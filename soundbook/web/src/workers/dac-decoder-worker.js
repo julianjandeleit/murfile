@@ -8,6 +8,9 @@ import wasmJspiUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jspi.wasm?url';
 let quantizerSession;
 let decoderSession;
 let decoderBackend = 'wasm';
+let quantizerBackend = 'wasm';
+let quantizerModelBuffer;
+let quantizerFallbackReason = null;
 
 ort.env.wasm.numThreads = self.crossOriginIsolated
   ? Math.min(4, self.navigator.hardwareConcurrency || 4)
@@ -189,6 +192,9 @@ async function prepare(baseUrl, profileId) {
   if (decoderSession) await decoderSession.release();
   quantizerSession = undefined;
   decoderSession = undefined;
+  quantizerModelBuffer = undefined;
+  quantizerBackend = 'wasm';
+  quantizerFallbackReason = null;
   activeProfile = null;
 
   const profile = resolveSbacDacProfile({ codecProfileId: profileId });
@@ -221,32 +227,60 @@ async function prepare(baseUrl, profileId) {
     throw new Error('DAC model manifest is missing required artifact digests.');
   }
 
-  let quantizerBuffer = await downloadModelAsset(
+  const quantizerBytes = await downloadModelAsset(
     `${origin.href}${profile.quantizerFile}?sha256=${manifest.quantizerSha256}`,
     manifest.quantizerSha256,
     'DAC quantizer',
   );
-  quantizerSession = await ort.InferenceSession.create(
-    quantizerBuffer,
-    { executionProviders: ['wasm'], graphOptimizationLevel: 'all' },
-  );
-  quantizerBuffer = null;
-
-  let decoderBuffer = await downloadModelAsset(
+  const decoderBuffer = await downloadModelAsset(
     `${origin.href}${profile.decoderFile}?sha256=${manifest.decoderSha256}`,
     manifest.decoderSha256,
     'DAC decoder',
   );
   const decoder = await createDecoderSession(decoderBuffer, profile);
-  decoderBuffer = null;
   decoderSession = decoder.session;
+
+  // Keep the quantizer on WASM for mobile GPU compatibility.
+  // The audio decoder continues to use WebGPU when available.
+  quantizerSession = await ort.InferenceSession.create(quantizerBytes, {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
+  });
+  quantizerBackend = 'wasm';
+  quantizerFallbackReason = null;
+  quantizerModelBuffer = undefined;
+
   activeProfile = profile;
   return {
     manifest,
+    quantizerBackend,
+    quantizerFallbackReason,
     decoderBackend,
     fallbackReason: decoder.fallbackReason,
     profileId: profile.id,
   };
+}
+
+async function runQuantizer(codeTensor) {
+  try {
+    return await quantizerSession.run({ codes: codeTensor });
+  } catch (error) {
+    if (quantizerBackend !== 'webgpu' || !quantizerModelBuffer) throw error;
+
+    quantizerFallbackReason = error instanceof Error ? error.message : String(error);
+    try {
+      await quantizerSession.release();
+    } catch {
+      // Continue with the CPU fallback even if GPU session cleanup fails.
+    }
+    quantizerSession = await ort.InferenceSession.create(quantizerModelBuffer, {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'all',
+    });
+    quantizerBackend = 'wasm';
+    quantizerModelBuffer = undefined;
+    return quantizerSession.run({ codes: codeTensor });
+  }
 }
 
 async function decode(codes, frameCount, coreFrames, profileId) {
@@ -272,29 +306,38 @@ async function decode(codes, frameCount, coreFrames, profileId) {
   const tensorStartedAt = performance.now();
   const codeTensor = tensorFromCodes(codes, frameCount, tensorFrameCount, profile);
   const tensorMs = performance.now() - tensorStartedAt;
+  let quantizerOutput;
+  let decoderOutput;
+  try {
+    const quantizerStartedAt = performance.now();
+    quantizerOutput = await runQuantizer(codeTensor);
+    const quantizerMs = performance.now() - quantizerStartedAt;
 
-  const quantizerStartedAt = performance.now();
-  const quantizerOutput = await quantizerSession.run({ codes: codeTensor });
-  const quantizerMs = performance.now() - quantizerStartedAt;
+    const decoderStartedAt = performance.now();
+    decoderOutput = await decoderSession.run({ z: quantizerOutput.z });
+    const decoderMs = performance.now() - decoderStartedAt;
 
-  const decoderStartedAt = performance.now();
-  const decoderOutput = await decoderSession.run({ z: quantizerOutput.z });
-  const decoderMs = performance.now() - decoderStartedAt;
-
-  const validSamples = frameCount * profile.samplesPerFrame;
-  const requiredSamples = (profile.contextFrames + coreFrames) * profile.samplesPerFrame;
-  if (decoderOutput.audio.data.length < requiredSamples) {
-    throw new Error(
-      `DAC decoder returned ${decoderOutput.audio.data.length} samples; expected at least ${requiredSamples} for the playback core.`,
-    );
+    const validSamples = frameCount * profile.samplesPerFrame;
+    const requiredSamples = (profile.contextFrames + coreFrames) * profile.samplesPerFrame;
+    if (decoderOutput.audio.data.length < requiredSamples) {
+      throw new Error(
+        `DAC decoder returned ${decoderOutput.audio.data.length} samples; expected at least ${requiredSamples} for the playback core.`,
+      );
+    }
+    return {
+      pcm: decoderOutput.audio.data.slice(0, Math.min(validSamples, decoderOutput.audio.data.length)),
+      decodeMs: performance.now() - startedAt,
+      tensorMs,
+      quantizerMs,
+      decoderMs,
+      quantizerBackend,
+      quantizerFallbackReason,
+    };
+  } finally {
+    codeTensor.dispose();
+    quantizerOutput?.z?.dispose();
+    decoderOutput?.audio?.dispose();
   }
-  return {
-    pcm: decoderOutput.audio.data.slice(0, Math.min(validSamples, decoderOutput.audio.data.length)),
-    decodeMs: performance.now() - startedAt,
-    tensorMs,
-    quantizerMs,
-    decoderMs,
-  };
 }
 
 self.addEventListener('message', (event) => {
@@ -309,7 +352,7 @@ self.addEventListener('message', (event) => {
       }));
   } else if (message.type === 'decode') {
     decode(message.codes, message.frameCount, message.coreFrames, message.profileId)
-      .then(({ pcm, decodeMs, tensorMs, quantizerMs, decoderMs }) => self.postMessage(
+      .then(({ pcm, decodeMs, tensorMs, quantizerMs, decoderMs, quantizerBackend, quantizerFallbackReason }) => self.postMessage(
         {
           type: 'decoded',
           requestId: message.requestId,
@@ -318,6 +361,8 @@ self.addEventListener('message', (event) => {
           tensorMs,
           quantizerMs,
           decoderMs,
+          quantizerBackend,
+          quantizerFallbackReason,
           decoderBackend,
         },
         [pcm.buffer],

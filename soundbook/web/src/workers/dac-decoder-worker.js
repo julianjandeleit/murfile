@@ -15,10 +15,11 @@ let decoderModelBuffer;
 let decoderFallbackReason = null;
 let webgpuBroken = false;
 
-const wasmThreadCount = self.crossOriginIsolated &&
-  typeof SharedArrayBuffer !== 'undefined'
-  ? Math.min(8, Math.max(4, self.navigator.hardwareConcurrency || 4))
-  : 1;
+// Leave ~2 cores free for QR scanning and the UI: ORT's WASM threads synchronize at every
+// operator, so one thread that loses its core to another busy thread stalls all the others.
+const threadingAvailable = self.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
+const availableCores = self.navigator.hardwareConcurrency || 4;
+let wasmThreadCount = threadingAvailable ? Math.min(8, Math.max(2, availableCores - 2)) : 1;
 ort.env.wasm.numThreads = wasmThreadCount;
 ort.env.wasm.wasmPaths = {
   'ort-wasm-simd-threaded.wasm': wasmSimdThreadedUrl,
@@ -27,6 +28,17 @@ ort.env.wasm.wasmPaths = {
   'ort-wasm-simd-threaded.jspi.wasm': wasmJspiUrl,
 };
 let activeProfile = null;
+let allowSpinning = true;
+
+// ORT's thread pool busy-waits between operators by default. That burns the cores other
+// workers (QR scanning) need and heats the phone; allow_spinning=0 lets idle threads sleep.
+function wasmSessionOptions() {
+  return {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
+    extra: { session: { intra_op: { allow_spinning: allowSpinning ? '1' : '0' } } },
+  };
+}
 
 async function sha256Hex(buffer) {
   const digest = await crypto.subtle.digest('SHA-256', buffer);
@@ -288,7 +300,7 @@ async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, a
     try {
       fp16Session = await ort.InferenceSession.create(
         fp16DecoderBuffer,
-        { executionProviders: ['wasm'], graphOptimizationLevel: 'all' },
+        wasmSessionOptions(),
       );
       const warmupTensor = new ort.Tensor(
         'float32',
@@ -308,7 +320,7 @@ async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, a
   if (!session) {
     session = await ort.InferenceSession.create(
       decoderBuffer,
-      { executionProviders: ['wasm'], graphOptimizationLevel: 'all' },
+      wasmSessionOptions(),
     );
     decoderBackend = 'wasm';
   }
@@ -316,7 +328,14 @@ async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, a
   return { session, fallbackReason: webgpuFailure };
 }
 
-async function prepare(baseUrl, profileId) {
+async function prepare(baseUrl, profileId, requestedThreads, spinning) {
+  allowSpinning = spinning !== false;
+  // Optional override (page URL ?threads=N); only effective before the first session is created.
+  if (threadingAvailable && Number.isInteger(requestedThreads) &&
+      requestedThreads >= 1 && requestedThreads <= 16) {
+    wasmThreadCount = requestedThreads;
+    ort.env.wasm.numThreads = wasmThreadCount;
+  }
   if (quantizerSession) await quantizerSession.release();
   if (decoderSession) await decoderSession.release();
   quantizerSession = undefined;
@@ -474,10 +493,7 @@ async function switchDecoderToWasm(reason) {
     throw new Error('The FP32 decoder model is unavailable for the WASM fallback.');
   }
 
-  decoderSession = await ort.InferenceSession.create(decoderModelBuffer, {
-    executionProviders: ['wasm'],
-    graphOptimizationLevel: 'all',
-  });
+  decoderSession = await ort.InferenceSession.create(decoderModelBuffer, wasmSessionOptions());
   decoderBackend = 'wasm';
   decoderFallbackReason = reason;
   self.postMessage({
@@ -491,35 +507,62 @@ async function switchDecoderToWasm(reason) {
   );
 }
 
-function validateDecoderOutput(output, requiredSamples) {
-  const samples = output?.audio?.data;
-  if (!samples || samples.length < requiredSamples) {
-    throw new Error(
-      `DAC decoder returned ${samples?.length ?? 0} samples; expected at least ${requiredSamples}.`,
-    );
+function validateDecoderOutput(output, requiredSamples, timing) {
+  const accessStartedAt = performance.now();
+  let samples;
+  try {
+    samples = output?.audio?.data;
+  } finally {
+    timing.decoderDataAccessMs += performance.now() - accessStartedAt;
   }
-  const invalidSample = samples.findIndex((sample) => !Number.isFinite(sample));
-  if (invalidSample !== -1) {
-    throw new Error(`DAC decoder returned a non-finite audio sample at index ${invalidSample}.`);
+
+  const validationStartedAt = performance.now();
+  try {
+    if (!samples || samples.length < requiredSamples) {
+      throw new Error(
+        `DAC decoder returned ${samples?.length ?? 0} samples; expected at least ${requiredSamples}.`,
+      );
+    }
+    const invalidSample = samples.findIndex((sample) => !Number.isFinite(sample));
+    if (invalidSample !== -1) {
+      throw new Error(`DAC decoder returned a non-finite audio sample at index ${invalidSample}.`);
+    }
+  } finally {
+    timing.decoderValidationMs += performance.now() - validationStartedAt;
   }
 }
 
-async function runDecoderWithFallback(latent, requiredSamples) {
+async function runDecoderWithFallback(latent, requiredSamples, timing) {
   let output;
   try {
-    output = await decoderSession.run({ z: latent });
-    validateDecoderOutput(output, requiredSamples);
+    const runStartedAt = performance.now();
+    try {
+      output = await decoderSession.run({ z: latent });
+    } finally {
+      timing.decoderRunMs += performance.now() - runStartedAt;
+    }
+    validateDecoderOutput(output, requiredSamples, timing);
     return output;
   } catch (error) {
     output?.audio?.dispose();
     if (!decoderBackend.startsWith('webgpu')) throw error;
 
     const gpuReason = `WebGPU decoder failed during inference: ${error instanceof Error ? error.message : String(error)}.`;
-    await switchDecoderToWasm(gpuReason);
+    const fallbackStartedAt = performance.now();
+    try {
+      await switchDecoderToWasm(gpuReason);
+    } finally {
+      timing.decoderFallbackMs += performance.now() - fallbackStartedAt;
+    }
 
     try {
-      output = await decoderSession.run({ z: latent });
-      validateDecoderOutput(output, requiredSamples);
+      const fallbackRunStartedAt = performance.now();
+      try {
+        output = await decoderSession.run({ z: latent });
+      } finally {
+        timing.decoderRunMs += performance.now() - fallbackRunStartedAt;
+      }
+      validateDecoderOutput(output, requiredSamples, timing);
       return output;
     } catch (fallbackError) {
       output?.audio?.dispose();
@@ -563,9 +606,16 @@ async function decode(codes, frameCount, coreFrames, profileId) {
       const validSamples = frameCount * profile.samplesPerFrame;
     const requiredSamples = (profile.contextFrames + coreFrames) * profile.samplesPerFrame;
     const decoderStartedAt = performance.now();
-    decoderOutput = await runDecoderWithFallback(quantizerOutput.z, requiredSamples);
+    const decoderTiming = {
+      decoderRunMs: 0,
+      decoderDataAccessMs: 0,
+      decoderValidationMs: 0,
+      decoderFallbackMs: 0,
+    };
+    decoderOutput = await runDecoderWithFallback(quantizerOutput.z, requiredSamples, decoderTiming);
     const decoderMs = performance.now() - decoderStartedAt;
     let pcm;
+    const pcmCopyStartedAt = performance.now();
     try {
       pcm = decoderOutput.audio.data.slice(
         0,
@@ -576,20 +626,31 @@ async function decode(codes, frameCount, coreFrames, profileId) {
       const gpuReason = `WebGPU buffer read failed: ${sliceError instanceof Error ? sliceError.message : String(sliceError)}.`;
       await switchDecoderToWasm(gpuReason);
       decoderOutput?.audio?.dispose();
-      decoderOutput = await decoderSession.run({ z: quantizerOutput.z });
-      validateDecoderOutput(decoderOutput, requiredSamples);
+      const fallbackRunStartedAt = performance.now();
+      try {
+        decoderOutput = await decoderSession.run({ z: quantizerOutput.z });
+      } finally {
+        decoderTiming.decoderRunMs += performance.now() - fallbackRunStartedAt;
+      }
+      validateDecoderOutput(decoderOutput, requiredSamples, decoderTiming);
       pcm = decoderOutput.audio.data.slice(
         0,
         Math.min(validSamples, decoderOutput.audio.data.length),
       );
     }
 
+    const pcmCopyMs = performance.now() - pcmCopyStartedAt;
     return {
       pcm,
       decodeMs: performance.now() - startedAt,
       tensorMs,
       quantizerMs,
       decoderMs,
+      decoderRunMs: decoderTiming.decoderRunMs,
+      decoderDataAccessMs: decoderTiming.decoderDataAccessMs,
+      decoderValidationMs: decoderTiming.decoderValidationMs,
+      decoderFallbackMs: decoderTiming.decoderFallbackMs,
+      pcmCopyMs,
       quantizerBackend,
       quantizerFallbackReason,
       decoderFallbackReason,
@@ -606,7 +667,7 @@ self.addEventListener('message', (event) => {
   const message = event.data;
   if (!message?.type) return;
   if (message.type === 'prepare') {
-    prepare(message.baseUrl, message.profileId)
+    prepare(message.baseUrl, message.profileId, message.threads, message.spinning)
       .then((result) => self.postMessage({ type: 'prepared', ...result }))
       .catch((error) => self.postMessage({
         type: 'prepare-error',
@@ -617,6 +678,8 @@ self.addEventListener('message', (event) => {
       .then((result) => {
         const {
           pcm, decodeMs, tensorMs, quantizerMs, decoderMs,
+          decoderRunMs, decoderDataAccessMs, decoderValidationMs,
+          decoderFallbackMs, pcmCopyMs,
           quantizerBackend, quantizerFallbackReason, decoderFallbackReason,
           wasmThreads,
         } = result;
@@ -628,6 +691,11 @@ self.addEventListener('message', (event) => {
           tensorMs,
           quantizerMs,
           decoderMs,
+          decoderRunMs,
+          decoderDataAccessMs,
+          decoderValidationMs,
+          decoderFallbackMs,
+          pcmCopyMs,
           quantizerBackend,
           quantizerFallbackReason,
           decoderBackend,

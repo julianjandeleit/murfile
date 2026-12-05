@@ -6,6 +6,7 @@ import {
   resolveSbacDacProfile,
 } from '../../../src/sbac-format.js';
 import { populateCameraSelect, requestCameraStream } from '../../../src/browser/camera.js';
+import { AdaptiveScanResolution, DEFAULT_SCAN_WIDTH } from '../../../src/browser/adaptive-scan-resolution.js';
 import './style.css';
 
 const $ = (id) => document.getElementById(id);
@@ -44,17 +45,134 @@ const decoder = new SoundbookDecoder();
 const qrWorker = new Worker(new URL('../../../web/src/workers/qr-worker.js', import.meta.url), { type: 'module' });
 const dacWorker = new Worker(new URL('./workers/dac-decoder-worker.js', import.meta.url), { type: 'module' });
 const FRAME_INTERVAL_MS = 500;
+const PLAYBACK_SCAN_INTERVAL_MS = 2500;
+
+const scanResolution = new AdaptiveScanResolution();
+let pendingScan = null;
 
 let mediaStream;
 let animationFrameId = 0;
 let lastFrameAt = 0;
 let frameId = 0;
 let workerBusy = false;
+let processingQrBatch = false;
+let qrReadbackInProgress = false;
 let frameSubmittedAt = 0;
 let selectedCameraId = '';
 let decodedQrCount = 0;
 let playbackRequested = false;
 let lastScanError = '';
+let cpuPressureState = 'unavailable';
+let cpuPressureObserver;
+let dacBaselineRealtimeFactor = null;
+let dacSlowdownStreak = 0;
+let dacRecoveryStreak = 0;
+let dacSlowdownLevel = 0;
+const DAC_QR_SCAN_MIN_BUFFER_SECONDS = 3.5;
+const DAC_QR_SCAN_BUFFER_MARGIN_SECONDS = 0.75;
+let estimatedQrWorkDurationMs = 1000;
+let qrTaskStartedAt = 0;
+
+function startComputePressureObserver() {
+  const Observer = globalThis.PressureObserver;
+  if (typeof Observer !== 'function') return;
+
+  try {
+    const observer = new Observer((records) => {
+      for (const record of records) {
+        if (record.source === 'cpu') cpuPressureState = record.state;
+      }
+    });
+    cpuPressureObserver = observer;
+    void observer.observe('cpu', { sampleInterval: 1000 }).catch(() => {
+      observer.disconnect();
+      if (cpuPressureObserver === observer) cpuPressureObserver = undefined;
+    });
+  } catch {
+    cpuPressureObserver = undefined;
+  }
+}
+
+function getPlaybackScanIntervalMs() {
+  const pressureIntervalMs = cpuPressureState === 'critical' ? 4000
+    : cpuPressureState === 'serious' ? 2500
+      : cpuPressureState === 'fair' ? 1500
+        : PLAYBACK_SCAN_INTERVAL_MS;
+  const slowdownIntervalMs = PLAYBACK_SCAN_INTERVAL_MS * (2 ** dacSlowdownLevel);
+  return Math.max(pressureIntervalMs, slowdownIntervalMs);
+}
+
+function observeDacRealtimeFactor(factor) {
+  if (!Number.isFinite(factor) || factor <= 0) return;
+  if (dacBaselineRealtimeFactor === null) {
+    dacBaselineRealtimeFactor = factor;
+    return;
+  }
+
+  if (factor < dacBaselineRealtimeFactor * 0.88) {
+    dacSlowdownStreak += 1;
+    dacRecoveryStreak = 0;
+    if (dacSlowdownStreak >= 2) {
+      dacSlowdownLevel = Math.min(2, dacSlowdownLevel + 1);
+      dacSlowdownStreak = 0;
+    }
+  } else if (factor >= dacBaselineRealtimeFactor * 0.95) {
+    dacRecoveryStreak += 1;
+    dacSlowdownStreak = 0;
+    if (dacRecoveryStreak >= 4) {
+      dacSlowdownLevel = Math.max(0, dacSlowdownLevel - 1);
+      dacRecoveryStreak = 0;
+    }
+  } else {
+    dacSlowdownStreak = 0;
+    dacRecoveryStreak = 0;
+  }
+}
+
+function getQueuedAudioSeconds() {
+  if (!dacAudioContext || dacAudioContext.state !== 'running') return 0;
+  return Math.max(0, dacScheduledUntil - dacAudioContext.currentTime);
+}
+
+function getRequiredQrScanBufferSeconds() {
+  return Math.max(
+    DAC_QR_SCAN_MIN_BUFFER_SECONDS,
+    estimatedQrWorkDurationMs / 1000 + DAC_QR_SCAN_BUFFER_MARGIN_SECONDS,
+  );
+}
+
+function hasEnoughAudioForQrScan() {
+  return dacWaitingForMore || getQueuedAudioSeconds() >= getRequiredQrScanBufferSeconds();
+}
+
+function recordQrTaskDuration() {
+  if (!qrTaskStartedAt) return;
+  const durationMs = performance.now() - qrTaskStartedAt;
+  estimatedQrWorkDurationMs = Math.max(
+    250,
+    estimatedQrWorkDurationMs * 0.75 + durationMs * 0.25,
+  );
+  qrTaskStartedAt = 0;
+}
+
+function shouldScanBeforeNextDacDecode() {
+  return Boolean(
+    mediaStream && !decoder.complete && !dacDecodeInProgress && !dacPumpStarting &&
+    !workerBusy && !processingQrBatch &&
+    performance.now() - lastFrameAt >= getPlaybackScanIntervalMs() &&
+    hasEnoughAudioForQrScan(),
+  );
+}
+
+function continueDacPlayback() {
+  if (!playbackRequested || qrReadbackInProgress || workerBusy || processingQrBatch) {
+    return Promise.resolve();
+  }
+  if (shouldScanBeforeNextDacDecode()) return Promise.resolve();
+  return pumpDacPlayback();
+}
+
+startComputePressureObserver();
 let dacPrepared = false;
 let dacPreparedProfileId = null;
 let uploadedDac;
@@ -315,6 +433,7 @@ async function startCamera() {
   selectedCameraId = await populateCameraSelect(elements.cameraSelect, selectedCameraId);
   elements.cameraSelect.disabled = true;
   lastFrameAt = 0;
+  scanResolution.reset();
   animationFrameId = requestAnimationFrame(scanLoop);
 }
 
@@ -341,14 +460,36 @@ async function submitFrame() {
   if (!sourceWidth || !elements.video.videoHeight) return;
 
   workerBusy = true;
+  qrReadbackInProgress = true;
   const captureStartedAt = performance.now();
+  qrTaskStartedAt = captureStartedAt;
   let bitmap;
   try {
-    bitmap = await createImageBitmap(elements.video);
+    // Resize natively before transfer: a full 4K frame copied into the worker is very slow on phones.
+    const forcedWidth = Number(new URLSearchParams(location.search).get('scanwidth')) ||
+      (new URLSearchParams(location.search).get('adaptive') === '1' ? 0 : DEFAULT_SCAN_WIDTH);
+    const plan = forcedWidth
+      ? { width: Math.min(forcedWidth, sourceWidth), isHighResolutionProbe: false }
+      : scanResolution.next(sourceWidth);
+    const resizeOptions = plan.width < sourceWidth
+      ? {
+        resizeWidth: plan.width,
+        resizeHeight: Math.round(elements.video.videoHeight * plan.width / sourceWidth),
+        resizeQuality: 'high',
+      }
+      : undefined;
+    pendingScan = {
+      sourceWidth,
+      isHighResolutionProbe: plan.isHighResolutionProbe,
+    };
+    bitmap = await createImageBitmap(elements.video, resizeOptions);
     const captureDurationMs = performance.now() - captureStartedAt;
     if (!mediaStream) {
       bitmap.close();
+      qrReadbackInProgress = false;
       workerBusy = false;
+      recordQrTaskDuration();
+      if (playbackRequested) void continueDacPlayback();
       return;
     }
 
@@ -363,14 +504,20 @@ async function submitFrame() {
     }, [bitmap]);
   } catch (error) {
     bitmap?.close();
+    qrReadbackInProgress = false;
     workerBusy = false;
+    recordQrTaskDuration();
     elements.scanDiagnostics.textContent = `Frame capture failed: ${error.message}`;
+    if (playbackRequested) void continueDacPlayback();
   }
 }
 
 function scanLoop(timestamp) {
   if (!mediaStream) return;
-  if (!decoder.complete && timestamp - lastFrameAt >= FRAME_INTERVAL_MS) {
+  const scanDue = playbackRequested
+    ? shouldScanBeforeNextDacDecode()
+    : timestamp - lastFrameAt >= FRAME_INTERVAL_MS;
+  if (!decoder.complete && !workerBusy && !processingQrBatch && scanDue) {
     lastFrameAt = timestamp;
     submitFrame();
   }
@@ -393,37 +540,63 @@ async function handleQrTexts(texts) {
   }
   renderStatus();
   if (playbackRequested && isSbacStatus(decoder.status)) {
-    void pumpDacPlayback();
+    void continueDacPlayback();
   }
 }
 
 qrWorker.addEventListener('message', (event) => {
+  qrReadbackInProgress = false;
   workerBusy = false;
   if (event.data?.type === 'scan-result') {
     const message = event.data;
     const roundTripMs = performance.now() - frameSubmittedAt;
+    const workerDurationMs = message.workerDurationMs ?? 0;
+    const workerHandoffMs = roundTripMs - workerDurationMs;
     const pctCount = (message.texts || []).filter((text) => text.startsWith('PCT1:')).length;
     elements.scanDiagnostics.textContent =
       `Scan ${message.scanWidth}×${message.scanHeight} px · ` +
       `capture ${Math.round(message.captureDurationMs)} ms · ` +
-      `prep ${Math.round(message.prepDurationMs)} ms · ` +
+      `prep ${Math.round(message.prepDurationMs)} ms (draw ${Math.round(message.drawDurationMs ?? 0)} / read ${Math.round(message.readDurationMs ?? 0)}) · ` +
       `ZXing ${Math.round(message.scanDurationMs)} ms · ` +
+      `QR worker ${Math.round(workerDurationMs)} ms · handoff ${Math.round(workerHandoffMs)} ms · ` +
       `${message.totalSymbols} QR found / ${(message.texts || []).length} decoded / ${pctCount} PCT1 · ` +
       `${Math.round(roundTripMs)} ms total`;
+    if (pendingScan) {
+      scanResolution.observe({
+        sourceWidth: pendingScan.sourceWidth,
+        scanWidth: message.scanWidth,
+        isHighResolutionProbe: pendingScan.isHighResolutionProbe,
+        symbolCount: message.totalSymbols,
+        smallestSymbolSide: message.smallestSymbolSide ?? 0,
+      });
+    }
+    processingQrBatch = true;
+    const qrBatchStartedAt = performance.now();
     void handleQrTexts(message.texts || []).catch((error) => {
       elements.statusTitle.textContent = 'Soundbook processing failed';
       elements.statusDetail.textContent = error.message;
+    }).finally(() => {
+      processingQrBatch = false;
+      const qrBatchMs = performance.now() - qrBatchStartedAt;
+      elements.scanDiagnostics.textContent += ` · main QR batch ${Math.round(qrBatchMs)} ms`;
+      recordQrTaskDuration();
+      if (playbackRequested) void continueDacPlayback();
     });
   } else if (event.data?.type === 'scan-error') {
+    recordQrTaskDuration();
     elements.scanDiagnostics.textContent = `Scan failed: ${event.data.message}`;
     elements.statusDetail.textContent = `QR recognition: ${event.data.message}`;
+    if (playbackRequested) void continueDacPlayback();
   }
 });
 
 qrWorker.addEventListener('error', (event) => {
+  qrReadbackInProgress = false;
   workerBusy = false;
+  recordQrTaskDuration();
   elements.statusTitle.textContent = 'QR scanner worker failed';
   elements.statusDetail.textContent = event.message;
+  if (playbackRequested) void continueDacPlayback();
 });
 
 const dacSources = new Set();
@@ -515,6 +688,7 @@ async function pumpDacPlayback() {
     direct: source.direct,
     startFrame: dacNextFrame,
     totalSamples: Math.round(range.header.durationMicros * profile.sampleRate / 1_000_000),
+    submittedAt: performance.now(),
   });
   dacWorker.postMessage({
     type: 'decode',
@@ -538,7 +712,7 @@ dacWorker.addEventListener('message', (event) => {
     const decoderLabel = event.data.decoderBackend === 'wasm'
       ? `DAC FP32 model via ${event.data.wasmThreads ?? 1}-thread WASM`
       : `${event.data.decoderBackend.toUpperCase()} decoder`;
-    const wasmThreadWarning = (event.data.wasmThreads ?? 1) < 4
+    const wasmThreadWarning = (event.data.wasmThreads ?? 1) < 2
       ? ' Threaded WASM is unavailable because this page is not cross-origin isolated; COOP/COEP headers are required.'
       : '';
     const decoderWarning = event.data.decoderBackend === 'wasm'
@@ -552,7 +726,7 @@ dacWorker.addEventListener('message', (event) => {
       decoderWarning;
     updateUploadedDacUi();
     updatePlaybackUi(decoder.status);
-    if (playbackRequested) void pumpDacPlayback();
+    if (playbackRequested) void continueDacPlayback();
   } else if (event.data?.type === 'model-progress') {
     const loadedMiB = (event.data.loaded / 1_048_576).toFixed(1);
     const progress = event.data.total > 0
@@ -565,7 +739,7 @@ dacWorker.addEventListener('message', (event) => {
       `Initializing ${event.data.decoderModel} decoder on ${event.data.backend}...`;
   } else if (event.data?.type === 'decoder-fallback') {
     const threads = event.data.wasmThreads ?? 1;
-    const threadWarning = threads < 4
+    const threadWarning = threads < 2
       ? ' Multi-threading is unavailable because cross-origin isolation or SharedArrayBuffer is missing.'
       : '';
     elements.dacStatus.textContent =
@@ -582,6 +756,10 @@ dacWorker.addEventListener('message', (event) => {
     updatePlaybackUi(decoder.status);
   } else if (event.data?.type === 'decoded') {
     const pending = pendingDacDecodes.get(event.data.requestId);
+    const dacRoundTripMs = pending
+      ? performance.now() - pending.submittedAt
+      : 0;
+    const dacOutsideWorkerMs = dacRoundTripMs - event.data.decodeMs;
     pendingDacDecodes.delete(event.data.requestId);
     dacDecodeInProgress = false;
     if (!pending || !playbackRequested || pending.direct !== Boolean(uploadedDac)) return;
@@ -607,7 +785,8 @@ dacWorker.addEventListener('message', (event) => {
     }
     const coreDurationSeconds = coreSamples / pending.sampleRate;
     const realtimeFactor = coreDurationSeconds / (event.data.decodeMs / 1000);
-    const wasmThreadWarning = (event.data.wasmThreads ?? 1) < 4
+    observeDacRealtimeFactor(realtimeFactor);
+    const wasmThreadWarning = (event.data.wasmThreads ?? 1) < 2
       ? ' Threaded WASM is unavailable because this page is not cross-origin isolated; COOP/COEP headers are required.'
       : '';
     const decoderLabel = event.data.decoderBackend === 'wasm'
@@ -620,7 +799,12 @@ dacWorker.addEventListener('message', (event) => {
       `DAC ${(event.data.quantizerBackend ?? 'wasm').toUpperCase()} quantizer + ${decoderLabel}: ${realtimeFactor.toFixed(2)}× real time. ` +
       `Tensor: ${event.data.tensorMs.toFixed(0)} ms; ` +
       `quantizer: ${event.data.quantizerMs.toFixed(0)} ms; ` +
-      `decoder: ${event.data.decoderMs.toFixed(0)} ms.` + decoderWarning;
+      `decoder: ${event.data.decoderMs.toFixed(0)} ms ` +
+      `(run ${event.data.decoderRunMs.toFixed(0)}, data ${event.data.decoderDataAccessMs.toFixed(0)}, ` +
+      `validation ${event.data.decoderValidationMs.toFixed(0)}, fallback ${event.data.decoderFallbackMs.toFixed(0)} ms); ` +
+      `PCM copy ${event.data.pcmCopyMs.toFixed(0)} ms; ` +
+      `DAC round trip ${dacRoundTripMs.toFixed(0)} ms (outside worker ${dacOutsideWorkerMs.toFixed(0)} ms). ` +
+      `Workload: CPU ${cpuPressureState}; QR interval ${(getPlaybackScanIntervalMs() / 1000).toFixed(1)} s.` + decoderWarning;
 
     const buffer = dacAudioContext.createBuffer(1, coreSamples, pending.sampleRate);
     buffer.copyToChannel(pcm.subarray(cropStart, cropEnd), 0);
@@ -639,17 +823,17 @@ dacWorker.addEventListener('message', (event) => {
         playbackRequested = false;
         dacFinished = true;
       }
-      if (playbackRequested) void pumpDacPlayback();
+      if (playbackRequested) void continueDacPlayback();
       updateUploadedDacUi();
       updatePlaybackUi(decoder.status);
     }, { once: true });
     source.start(startAt);
 
     if (dacScheduledUntil - dacAudioContext.currentTime < 4) {
-      void pumpDacPlayback();
+      void continueDacPlayback();
     } else {
       clearTimeout(dacPumpTimer);
-      dacPumpTimer = setTimeout(() => void pumpDacPlayback(), 750);
+      dacPumpTimer = setTimeout(() => void continueDacPlayback(), 750);
     }
     updateUploadedDacUi();
     updatePlaybackUi(decoder.status);
@@ -680,7 +864,7 @@ async function toggleDacPlayback(expectedDirect) {
       dacFinished = false;
     }
     playbackRequested = true;
-    void pumpDacPlayback().catch((error) => {
+    void continueDacPlayback().catch((error) => {
       playbackRequested = false;
       elements.dacStatus.textContent = `DAC playback failed: ${error.message}`;
       updateUploadedDacUi();
@@ -765,6 +949,7 @@ elements.downloadButton.addEventListener('click', () => {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 window.addEventListener('pagehide', () => {
+  cpuPressureObserver?.disconnect();
   stopCamera();
   for (const source of dacSources) source.stop();
   if (dacAudioContext?.state !== 'closed') void dacAudioContext?.close();
@@ -827,6 +1012,8 @@ elements.dacPrepareButton.addEventListener('click', () => {
    dacWorker.postMessage({
      type: 'prepare',
      baseUrl: '/murfile/soundbook/models/',
+     threads: Number(new URLSearchParams(location.search).get('threads')) || undefined,
+     spinning: new URLSearchParams(location.search).get('spin') !== '0',
      profileId: profile.id,
    });
  })().catch((error) => {

@@ -1,0 +1,21 @@
+{
+  "model": "descript-audio-codec",
+  "release": "0.0.5",
+  "modelType": "16khz",
+  "sampleRate": 16000,
+  "hopLength": 320,
+  "frameRate": 50,
+  "frameRateNumerator": 16000,
+  "frameRateDenominator": 320,
+  "codebookCount": 12,
+  "codebookSize": 1024,
+  "latentChannels": 1024,
+  "quantizerInputType": "int64",
+  "weightsSha256": "95ab7176b67137d4d4c6c54b8d6ef3cea797faec228cb03ad084badcad570b4d",
+  "quantizerSha256": "e8f9f33f36ad23a9e26878cf85264a826ef5b43a3ddc81b1c6dcf59c249392a7",
+  "decoderSha256": "b04cc3a548cc61a1b934a5e8bba1c14369a7fb520368df05ca16c4f8e2444a6e",
+  "decoderFp16File": "dac_16k_decoder_fp16.onnx",
+  "decoderFp16Sha256": "b8c41ca5b3d89f2e19992dafb5bf4b8859e6652b05d52a0311502c7230a41ff5",
+  "exportFrameCount": 32,
+  "opset": 17
+}

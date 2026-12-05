@@ -40,6 +40,7 @@ def parse_args():
     parser.add_argument("--component", choices=("quantizer", "decoder"), required=True)
     parser.add_argument("--frame-count", type=int, default=32)
     parser.add_argument("--sample-rate", type=int, choices=(16000, 44100), default=16000)
+    parser.add_argument("--fp16", action="store_true", help="Also export an FP16 decoder with FP32 input/output.")
     return parser.parse_args()
 
 
@@ -79,6 +80,64 @@ def verify_16khz_export(model, module, component, codebook_count, frame_count):
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
     maximum_error = (actual - expected).abs().max().item()
     print(f"16 kHz {component} PyTorch parity verified (max abs error: {maximum_error:.3e}).")
+
+
+def export_fp16_decoder(source_path, target_path):
+    try:
+        import onnx
+        from onnxconverter_common import float16
+    except ImportError as error:
+        raise SystemExit(
+            "FP16 export requires onnx and onnxconverter-common; install with "
+            "python -m pip install onnx onnxconverter-common."
+        ) from error
+
+    model = onnx.load(str(source_path))
+
+    def shape_signature(value):
+        return tuple(
+            dimension.dim_param or (
+                dimension.dim_value if dimension.HasField("dim_value") else None
+            )
+            for dimension in value.type.tensor_type.shape.dim
+        )
+
+    original_inputs = {
+        value.name: shape_signature(value) for value in model.graph.input
+    }
+    original_outputs = {
+        value.name: shape_signature(value) for value in model.graph.output
+    }
+
+    converted = float16.convert_float_to_float16(
+        model,
+        keep_io_types=True,
+        op_block_list=["ConvTranspose"],
+    )
+    onnx.checker.check_model(converted)
+
+    for value in [*converted.graph.input, *converted.graph.output]:
+        if value.type.tensor_type.elem_type != onnx.TensorProto.FLOAT:
+            raise RuntimeError(f"FP16 conversion changed external tensor type: {value.name}.")
+
+    converted_inputs = {
+        value.name: shape_signature(value) for value in converted.graph.input
+    }
+    converted_outputs = {
+        value.name: shape_signature(value) for value in converted.graph.output
+    }
+    if converted_inputs != original_inputs or converted_outputs != original_outputs:
+        raise RuntimeError("FP16 conversion changed the decoder's input/output shapes.")
+
+    fp16_initializers = sum(
+        initializer.data_type == onnx.TensorProto.FLOAT16
+        for initializer in converted.graph.initializer
+    )
+    if fp16_initializers == 0:
+        raise RuntimeError("FP16 conversion did not convert any decoder weights.")
+
+    onnx.save(converted, str(target_path))
+    print(f"FP16 decoder exported ({fp16_initializers} FP16 initializers): {target_path}")
 
 
 def main():
@@ -161,6 +220,9 @@ def main():
             },
         )
         print(f"Exported decoder graph: {decoder_path}")
+        if args.fp16:
+            fp16_path = args.out / f"{prefix}_decoder_fp16.onnx"
+            export_fp16_decoder(decoder_path, fp16_path)
 
 
 if __name__ == "__main__":

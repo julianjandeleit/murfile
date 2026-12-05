@@ -14,6 +14,11 @@ function parseArgs(argv) {
   const options = {};
   for (let index = 0; index < argv.length; index += 1) {
     const name = argv[index];
+    if (name === '--fp16') {
+      if (options.fp16) throw new Error('--fp16 may only be specified once.');
+      options.fp16 = true;
+      continue;
+    }
     if (!['--weights', '--out', '--python', '--frame-count', '--sample-rate'].includes(name)) {
       throw new Error(`Unknown option: ${name}`);
     }
@@ -23,7 +28,7 @@ function parseArgs(argv) {
     index += 1;
   }
   if (!options.weights || !options.out) {
-    throw new Error('Usage: npm run export:dac-onnx -- --weights <checkpoint-file-or-model-directory> --out <directory> [--sample-rate 16000|44100] [--python <executable>]');
+    throw new Error('Usage: npm run export:dac-onnx -- --weights <checkpoint-file-or-model-directory> --out <directory> [--sample-rate 16000|44100] [--python <executable>] [--fp16]');
   }
   return options;
 }
@@ -65,13 +70,15 @@ async function main() {
   }
 
   for (const component of ['quantizer', 'decoder']) {
-    runPython(python, script, [
+    const args = [
       '--weights', weights,
       '--out', output,
       '--component', component,
       '--sample-rate', String(sampleRate),
       '--frame-count', frameCount,
-    ]);
+    ];
+    if (options.fp16 && component === 'decoder') args.push('--fp16');
+    runPython(python, script, args);
   }
 
   const prefix = is16k ? 'dac_16k' : 'dac_44khz';
@@ -109,6 +116,10 @@ async function main() {
     weightsSha256: modelSha256,
     quantizerSha256: await sha256File(quantizerPath),
     decoderSha256: await sha256File(decoderPath),
+    ...(options.fp16 ? {
+      decoderFp16File: `${prefix}_decoder_fp16.onnx`,
+      decoderFp16Sha256: await sha256File(join(output, `${prefix}_decoder_fp16.onnx`)),
+    } : {}),
     exportFrameCount: Number(frameCount),
     opset: 17,
   };

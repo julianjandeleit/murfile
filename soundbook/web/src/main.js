@@ -535,15 +535,21 @@ dacWorker.addEventListener('message', (event) => {
     elements.dacPrepareButton.disabled = true;
     elements.dacPrepareButton.textContent = 'DAC models ready';
     const quantizerLabel = `${(event.data.quantizerBackend ?? 'wasm').toUpperCase()} quantizer`;
-    const decoderLabel = `${event.data.decoderBackend.toUpperCase()} decoder`;
+    const decoderLabel = event.data.decoderBackend === 'wasm'
+      ? `DAC FP32 model via ${event.data.wasmThreads ?? 1}-thread WASM`
+      : `${event.data.decoderBackend.toUpperCase()} decoder`;
+    const wasmThreadWarning = (event.data.wasmThreads ?? 1) < 4
+      ? ' Threaded WASM is unavailable because this page is not cross-origin isolated; COOP/COEP headers are required.'
+      : '';
+    const decoderWarning = event.data.decoderBackend === 'wasm'
+      ? ` GPU unavailable: ${event.data.fallbackReason ?? 'decoder unavailable'}.${wasmThreadWarning}`
+      : (event.data.fallbackReason ? ` ${event.data.fallbackReason}` : '');
     elements.dacStatus.textContent =
       `Pinned DAC ${event.data.manifest.release} ${event.data.manifest.modelType} ready: ${quantizerLabel} + ${decoderLabel}.` +
       (event.data.quantizerFallbackReason
         ? ` Quantizer fallback: ${event.data.quantizerFallbackReason}`
         : '') +
-      (event.data.decoderBackend === 'wasm'
-        ? ` WebGPU decoder unavailable: ${event.data.fallbackReason}`
-        : '');
+      decoderWarning;
     updateUploadedDacUi();
     updatePlaybackUi(decoder.status);
     if (playbackRequested) void pumpDacPlayback();
@@ -554,6 +560,16 @@ dacWorker.addEventListener('message', (event) => {
       : `${loadedMiB} MiB`;
     elements.dacStatus.textContent =
       `Downloading ${event.data.name}: ${progress}.`;
+  } else if (event.data?.type === 'decoder-initializing') {
+    elements.dacStatus.textContent =
+      `Initializing ${event.data.decoderModel} decoder on ${event.data.backend}...`;
+  } else if (event.data?.type === 'decoder-fallback') {
+    const threads = event.data.wasmThreads ?? 1;
+    const threadWarning = threads < 4
+      ? ' Multi-threading is unavailable because cross-origin isolation or SharedArrayBuffer is missing.'
+      : '';
+    elements.dacStatus.textContent =
+      `GPU decoder unavailable. Using ${event.data.decoderModel ?? 'DAC FP32'} via ${threads}-thread WASM. Reason: ${event.data.reason}${threadWarning}`;
   } else if (event.data?.type === 'prepare-error') {
     elements.dacPrepareButton.disabled = false;
     elements.dacPrepareButton.textContent = 'Retry DAC preparation';
@@ -591,11 +607,20 @@ dacWorker.addEventListener('message', (event) => {
     }
     const coreDurationSeconds = coreSamples / pending.sampleRate;
     const realtimeFactor = coreDurationSeconds / (event.data.decodeMs / 1000);
+    const wasmThreadWarning = (event.data.wasmThreads ?? 1) < 4
+      ? ' Threaded WASM is unavailable because this page is not cross-origin isolated; COOP/COEP headers are required.'
+      : '';
+    const decoderLabel = event.data.decoderBackend === 'wasm'
+      ? `DAC FP32 decoder via ${event.data.wasmThreads ?? 1}-thread WASM`
+      : `${event.data.decoderBackend.toUpperCase()} decoder`;
+    const decoderWarning = event.data.decoderBackend === 'wasm'
+      ? ` GPU unavailable: ${event.data.decoderFallbackReason ?? 'decoder unavailable'}.${wasmThreadWarning}`
+      : (event.data.decoderFallbackReason ? ` ${event.data.decoderFallbackReason}` : '');
     elements.dacStatus.textContent =
-      `DAC ${(event.data.quantizerBackend ?? 'wasm').toUpperCase()} quantizer + ${event.data.decoderBackend.toUpperCase()} decoder: ${realtimeFactor.toFixed(2)}× real time. ` +
+      `DAC ${(event.data.quantizerBackend ?? 'wasm').toUpperCase()} quantizer + ${decoderLabel}: ${realtimeFactor.toFixed(2)}× real time. ` +
       `Tensor: ${event.data.tensorMs.toFixed(0)} ms; ` +
       `quantizer: ${event.data.quantizerMs.toFixed(0)} ms; ` +
-      `decoder: ${event.data.decoderMs.toFixed(0)} ms.`;
+      `decoder: ${event.data.decoderMs.toFixed(0)} ms.` + decoderWarning;
 
     const buffer = dacAudioContext.createBuffer(1, coreSamples, pending.sampleRate);
     buffer.copyToChannel(pcm.subarray(cropStart, cropEnd), 0);

@@ -11,10 +11,15 @@ let decoderBackend = 'wasm';
 let quantizerBackend = 'wasm';
 let quantizerModelBuffer;
 let quantizerFallbackReason = null;
+let decoderModelBuffer;
+let decoderFallbackReason = null;
+let webgpuBroken = false;
 
-ort.env.wasm.numThreads = self.crossOriginIsolated
-  ? Math.min(4, self.navigator.hardwareConcurrency || 4)
+const wasmThreadCount = self.crossOriginIsolated &&
+  typeof SharedArrayBuffer !== 'undefined'
+  ? Math.min(8, Math.max(4, self.navigator.hardwareConcurrency || 4))
   : 1;
+ort.env.wasm.numThreads = wasmThreadCount;
 ort.env.wasm.wasmPaths = {
   'ort-wasm-simd-threaded.wasm': wasmSimdThreadedUrl,
   'ort-wasm-simd-threaded.jsep.wasm': wasmJsepUrl,
@@ -140,51 +145,175 @@ function tensorFromCodes(codes, frameCount, tensorFrameCount, profile) {
   );
 }
 
-async function createDecoderSession(decoderBuffer, profile) {
-  let webgpuFailure = 'WebGPU is unavailable in this browser.';
-  if (self.navigator?.gpu) {
-    let session;
-    try {
-      const adapter = await self.navigator.gpu.requestAdapter({
-        powerPreference: 'high-performance',
-      });
-      if (adapter) {
-        session = await ort.InferenceSession.create(
-          decoderBuffer,
-          { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' },
-        );
-        const warmupLatent = new Float32Array(profile.latentChannels * profile.webgpuWindowFrames);
-        await session.run({
-          z: new ort.Tensor(
-            'float32',
-            warmupLatent,
-            [1, profile.latentChannels, profile.webgpuWindowFrames],
-          ),
-        });
-        decoderBackend = 'webgpu';
-        return { session, fallbackReason: null };
-      }
-      webgpuFailure = 'No high-performance WebGPU adapter is available.';
-    } catch (error) {
-      webgpuFailure = error instanceof Error ? error.message : String(error);
+function withTimeout(promise, timeoutMs, operation, cleanupLateResult) {
+  let timedOut = false;
+  let timeoutId;
+  const task = Promise.resolve(promise);
+
+  task.then((result) => {
+    if (timedOut && cleanupLateResult) {
+      Promise.resolve(cleanupLateResult(result)).catch(() => {});
     }
-    if (session) {
-      try {
-        await session.release();
-      } catch (error) {
-        webgpuFailure += ` GPU session cleanup also failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`;
-      }
+  }, () => {});
+
+  return new Promise((resolve, reject) => {
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      reject(new Error(`${operation} timed out after ${timeoutMs / 1000} seconds.`));
+    }, timeoutMs);
+
+    task.then((result) => {
+      if (timedOut) return;
+      clearTimeout(timeoutId);
+      resolve(result);
+    }, (error) => {
+      if (timedOut) return;
+      clearTimeout(timeoutId);
+      reject(error);
+    });
+  });
+}
+
+async function createWebGpuDecoderSession(decoderBuffer, profile) {
+  const session = await ort.InferenceSession.create(
+    decoderBuffer,
+    { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' },
+  );
+  const warmupTensor = new ort.Tensor(
+    'float32',
+    new Float32Array(profile.latentChannels * profile.webgpuWindowFrames),
+    [1, profile.latentChannels, profile.webgpuWindowFrames],
+  );
+  let warmupOutput;
+  try {
+    warmupOutput = await session.run({ z: warmupTensor });
+    if (warmupOutput?.audio && typeof warmupOutput.audio.getData === 'function') {
+      await warmupOutput.audio.getData();
+    }
+    return session;
+  } catch (error) {
+    try { await session.release(); } catch {}
+    throw error;
+  } finally {
+    try { warmupTensor?.dispose(); } catch {}
+    try { warmupOutput?.audio?.dispose(); } catch {}
+  }
+}
+
+async function _removedProbeWebGpuMemory(adapter, modelBuffer) {
+  let device;
+  const buffers = [];
+  try {
+    device = await adapter.requestDevice();
+    const maxBufferSize = device.limits.maxBufferSize;
+    const maxStorageSize = device.limits.maxStorageBufferBindingSize;
+    const chunkSize = Math.min(64 * 1024 * 1024, maxBufferSize, maxStorageSize);
+    const requiredBytes = modelBuffer.byteLength * 2;
+
+    if (!Number.isSafeInteger(requiredBytes) || chunkSize < 4) {
+      return { ok: false, reason: 'GPU memory limits are insufficient for the decoder.' };
+    }
+
+    device.pushErrorScope('out-of-memory');
+    let remaining = requiredBytes;
+    while (remaining > 0) {
+      const size = Math.min(remaining, chunkSize);
+      buffers.push(device.createBuffer({
+        size: Math.ceil(size / 4) * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      }));
+      remaining -= size;
+    }
+
+    const allocationError = await device.popErrorScope();
+    if (allocationError) {
+      return { ok: false, reason: `GPU memory preflight failed: ${allocationError.message}` };
+    }
+    return { ok: true };
+  } catch (error) {
+    try {
+      await device?.popErrorScope();
+    } catch {}
+    return {
+      ok: false,
+      reason: `GPU memory preflight failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  } finally {
+    for (const buffer of buffers) buffer.destroy();
+    device?.destroy();
+  }
+}
+
+async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, adapter, initialWebGpuFailure) {
+  let webgpuFailure = initialWebGpuFailure;
+  // Profiles that ship an FP16 decoder use WebGPU only via FP16 (needs shader-f16)
+  // and otherwise run on CPU. FP32 on WebGPU is only used for profiles without FP16.
+  const gpuCandidate = fp16DecoderBuffer
+    ? (adapter?.features?.has('shader-f16')
+      ? { buffer: fp16DecoderBuffer, modelName: 'DAC FP16 mixed', backend: 'webgpu-fp16-mixed' }
+      : null)
+    : { buffer: decoderBuffer, modelName: 'DAC FP32', backend: 'webgpu-fp32' };
+
+  if (adapter && gpuCandidate) {
+    self.postMessage({ type: 'decoder-initializing', decoderModel: gpuCandidate.modelName, backend: 'WebGPU' });
+    try {
+      // A lost or out-of-memory GPU device can leave ORT promises pending forever,
+      // so the attempt (session creation + warmup) is time-bounded.
+      const session = await withTimeout(
+        createWebGpuDecoderSession(gpuCandidate.buffer, profile),
+        45_000,
+        'WebGPU decoder initialization',
+        (lateSession) => lateSession.release(),
+      );
+      decoderBackend = gpuCandidate.backend;
+      decoderFallbackReason = null;
+      return { session, fallbackReason: null };
+    } catch (error) {
+      webgpuBroken = true;
+      webgpuFailure = `${gpuCandidate.modelName} WebGPU failed: ${error instanceof Error ? error.message : String(error)}`;
+      console.warn('[Soundbook] WebGPU failed; falling back to CPU (WASM):', webgpuFailure);
     }
   }
 
-  decoderSession = await ort.InferenceSession.create(
-    decoderBuffer,
-    { executionProviders: ['wasm'], graphOptimizationLevel: 'all' },
-  );
-  decoderBackend = 'wasm';
-  return { session: decoderSession, fallbackReason: webgpuFailure };
+  webgpuFailure ??= 'WebGPU decoder is unavailable.';
+  self.postMessage({
+    type: 'decoder-fallback',
+    decoderModel: fp16DecoderBuffer ? 'DAC FP16 mixed' : 'DAC FP32',
+    reason: webgpuFailure,
+    wasmThreads: wasmThreadCount,
+  });
+  let session;
+  if (fp16DecoderBuffer) {
+    let fp16Session;
+    try {
+      fp16Session = await ort.InferenceSession.create(
+        fp16DecoderBuffer,
+        { executionProviders: ['wasm'], graphOptimizationLevel: 'all' },
+      );
+      const warmupTensor = new ort.Tensor(
+        'float32',
+        new Float32Array(profile.latentChannels * profile.webgpuWindowFrames),
+        [1, profile.latentChannels, profile.webgpuWindowFrames],
+      );
+      const warmupOutput = await fp16Session.run({ z: warmupTensor });
+      try { warmupOutput?.audio?.dispose(); } catch {}
+      try { warmupTensor.dispose(); } catch {}
+      session = fp16Session;
+      decoderBackend = 'wasm-fp16';
+    } catch (error) {
+      try { await fp16Session?.release(); } catch {}
+      console.warn('[Soundbook] FP16 on WASM failed, using FP32 WASM:', error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (!session) {
+    session = await ort.InferenceSession.create(
+      decoderBuffer,
+      { executionProviders: ['wasm'], graphOptimizationLevel: 'all' },
+    );
+    decoderBackend = 'wasm';
+  }
+  decoderFallbackReason = webgpuFailure;
+  return { session, fallbackReason: webgpuFailure };
 }
 
 async function prepare(baseUrl, profileId) {
@@ -192,6 +321,8 @@ async function prepare(baseUrl, profileId) {
   if (decoderSession) await decoderSession.release();
   quantizerSession = undefined;
   decoderSession = undefined;
+  decoderModelBuffer = undefined;
+  decoderFallbackReason = null;
   quantizerModelBuffer = undefined;
   quantizerBackend = 'wasm';
   quantizerFallbackReason = null;
@@ -227,6 +358,37 @@ async function prepare(baseUrl, profileId) {
     throw new Error('DAC model manifest is missing required artifact digests.');
   }
 
+  const hasFp16Decoder = manifest.decoderFp16File !== undefined ||
+    manifest.decoderFp16Sha256 !== undefined;
+  if (hasFp16Decoder &&
+      (typeof manifest.decoderFp16File !== 'string' ||
+       !/^[a-zA-Z0-9_-]+\.onnx$/.test(manifest.decoderFp16File) ||
+       !/^[0-9a-f]{64}$/i.test(manifest.decoderFp16Sha256 ?? ''))) {
+    throw new Error('DAC manifest has invalid FP16 decoder metadata.');
+  }
+
+  let webgpuAdapter = null;
+  let webgpuFailure = null;
+  if (webgpuBroken) {
+    webgpuFailure = 'WebGPU disabled in this worker after a prior GPU error.';
+  } else if (!self.navigator?.gpu) {
+    webgpuFailure = 'WebGPU is unavailable in this browser.';
+  } else {
+    try {
+      webgpuAdapter = await self.navigator.gpu.requestAdapter({
+        powerPreference: 'high-performance',
+      });
+      if (!webgpuAdapter) {
+        webgpuFailure = 'No high-performance WebGPU adapter is available.';
+      } else if (hasFp16Decoder && !webgpuAdapter.features.has('shader-f16')) {
+        webgpuFailure = 'No shader-f16 support on this GPU/browser; running the FP16 decoder on CPU (WASM) instead of WebGPU.';
+      }
+    } catch (error) {
+      webgpuFailure = error instanceof Error ? error.message : String(error);
+      webgpuAdapter = null;
+    }
+  }
+
   const quantizerBytes = await downloadModelAsset(
     `${origin.href}${profile.quantizerFile}?sha256=${manifest.quantizerSha256}`,
     manifest.quantizerSha256,
@@ -235,10 +397,25 @@ async function prepare(baseUrl, profileId) {
   const decoderBuffer = await downloadModelAsset(
     `${origin.href}${profile.decoderFile}?sha256=${manifest.decoderSha256}`,
     manifest.decoderSha256,
-    'DAC decoder',
+    'DAC decoder FP32',
   );
-  const decoder = await createDecoderSession(decoderBuffer, profile);
+  decoderModelBuffer = decoderBuffer;
+  const fp16DecoderBuffer = hasFp16Decoder
+    ? await downloadModelAsset(
+      `${origin.href}${manifest.decoderFp16File}?sha256=${manifest.decoderFp16Sha256}`,
+      manifest.decoderFp16Sha256,
+      'DAC decoder FP16',
+    )
+    : null;
+  const decoder = await createDecoderSession(
+    fp16DecoderBuffer,
+    decoderBuffer,
+    profile,
+    webgpuAdapter,
+    webgpuFailure,
+  );
   decoderSession = decoder.session;
+  decoderFallbackReason = decoder.fallbackReason;
 
   // Keep the quantizer on WASM for mobile GPU compatibility.
   // The audio decoder continues to use WebGPU when available.
@@ -257,6 +434,7 @@ async function prepare(baseUrl, profileId) {
     quantizerFallbackReason,
     decoderBackend,
     fallbackReason: decoder.fallbackReason,
+    wasmThreads: wasmThreadCount,
     profileId: profile.id,
   };
 }
@@ -283,6 +461,75 @@ async function runQuantizer(codeTensor) {
   }
 }
 
+async function switchDecoderToWasm(reason) {
+  const previousSession = decoderSession;
+  decoderSession = undefined;
+  try {
+    await previousSession?.release();
+  } catch {
+    // Continue with the CPU fallback if the failed GPU session cannot be released.
+  }
+
+  if (!decoderModelBuffer) {
+    throw new Error('The FP32 decoder model is unavailable for the WASM fallback.');
+  }
+
+  decoderSession = await ort.InferenceSession.create(decoderModelBuffer, {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
+  });
+  decoderBackend = 'wasm';
+  decoderFallbackReason = reason;
+  self.postMessage({
+    type: 'decoder-fallback',
+    decoderModel: 'DAC FP32',
+    reason,
+    wasmThreads: wasmThreadCount,
+  });
+  console.warn(
+    `[Soundbook] ${reason} Falling back to the ${wasmThreadCount}-thread WASM decoder.`,
+  );
+}
+
+function validateDecoderOutput(output, requiredSamples) {
+  const samples = output?.audio?.data;
+  if (!samples || samples.length < requiredSamples) {
+    throw new Error(
+      `DAC decoder returned ${samples?.length ?? 0} samples; expected at least ${requiredSamples}.`,
+    );
+  }
+  const invalidSample = samples.findIndex((sample) => !Number.isFinite(sample));
+  if (invalidSample !== -1) {
+    throw new Error(`DAC decoder returned a non-finite audio sample at index ${invalidSample}.`);
+  }
+}
+
+async function runDecoderWithFallback(latent, requiredSamples) {
+  let output;
+  try {
+    output = await decoderSession.run({ z: latent });
+    validateDecoderOutput(output, requiredSamples);
+    return output;
+  } catch (error) {
+    output?.audio?.dispose();
+    if (!decoderBackend.startsWith('webgpu')) throw error;
+
+    const gpuReason = `WebGPU decoder failed during inference: ${error instanceof Error ? error.message : String(error)}.`;
+    await switchDecoderToWasm(gpuReason);
+
+    try {
+      output = await decoderSession.run({ z: latent });
+      validateDecoderOutput(output, requiredSamples);
+      return output;
+    } catch (fallbackError) {
+      output?.audio?.dispose();
+      throw new Error(
+        `${gpuReason} WASM fallback (${wasmThreadCount} threads) also failed: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}.`,
+      );
+    }
+  }
+}
+
 async function decode(codes, frameCount, coreFrames, profileId) {
   if (!quantizerSession || !decoderSession || !activeProfile) {
     throw new Error('DAC decoder models have not been prepared.');
@@ -296,7 +543,7 @@ async function decode(codes, frameCount, coreFrames, profileId) {
 
   const profile = activeProfile;
   const startedAt = performance.now();
-  const tensorFrameCount = decoderBackend === 'webgpu'
+  const tensorFrameCount = (decoderBackend.startsWith('webgpu') || decoderBackend === 'wasm-fp16')
     ? profile.webgpuWindowFrames
     : frameCount;
   if (frameCount > tensorFrameCount) {
@@ -313,30 +560,45 @@ async function decode(codes, frameCount, coreFrames, profileId) {
     quantizerOutput = await runQuantizer(codeTensor);
     const quantizerMs = performance.now() - quantizerStartedAt;
 
-    const decoderStartedAt = performance.now();
-    decoderOutput = await decoderSession.run({ z: quantizerOutput.z });
-    const decoderMs = performance.now() - decoderStartedAt;
-
-    const validSamples = frameCount * profile.samplesPerFrame;
+      const validSamples = frameCount * profile.samplesPerFrame;
     const requiredSamples = (profile.contextFrames + coreFrames) * profile.samplesPerFrame;
-    if (decoderOutput.audio.data.length < requiredSamples) {
-      throw new Error(
-        `DAC decoder returned ${decoderOutput.audio.data.length} samples; expected at least ${requiredSamples} for the playback core.`,
+    const decoderStartedAt = performance.now();
+    decoderOutput = await runDecoderWithFallback(quantizerOutput.z, requiredSamples);
+    const decoderMs = performance.now() - decoderStartedAt;
+    let pcm;
+    try {
+      pcm = decoderOutput.audio.data.slice(
+        0,
+        Math.min(validSamples, decoderOutput.audio.data.length),
+      );
+    } catch (sliceError) {
+      if (!decoderBackend.startsWith('webgpu')) throw sliceError;
+      const gpuReason = `WebGPU buffer read failed: ${sliceError instanceof Error ? sliceError.message : String(sliceError)}.`;
+      await switchDecoderToWasm(gpuReason);
+      decoderOutput?.audio?.dispose();
+      decoderOutput = await decoderSession.run({ z: quantizerOutput.z });
+      validateDecoderOutput(decoderOutput, requiredSamples);
+      pcm = decoderOutput.audio.data.slice(
+        0,
+        Math.min(validSamples, decoderOutput.audio.data.length),
       );
     }
+
     return {
-      pcm: decoderOutput.audio.data.slice(0, Math.min(validSamples, decoderOutput.audio.data.length)),
+      pcm,
       decodeMs: performance.now() - startedAt,
       tensorMs,
       quantizerMs,
       decoderMs,
       quantizerBackend,
       quantizerFallbackReason,
+      decoderFallbackReason,
+      wasmThreads: wasmThreadCount,
     };
   } finally {
-    codeTensor.dispose();
-    quantizerOutput?.z?.dispose();
-    decoderOutput?.audio?.dispose();
+    try { codeTensor?.dispose(); } catch {}
+    try { quantizerOutput?.z?.dispose(); } catch {}
+    try { decoderOutput?.audio?.dispose(); } catch {}
   }
 }
 
@@ -352,8 +614,13 @@ self.addEventListener('message', (event) => {
       }));
   } else if (message.type === 'decode') {
     decode(message.codes, message.frameCount, message.coreFrames, message.profileId)
-      .then(({ pcm, decodeMs, tensorMs, quantizerMs, decoderMs, quantizerBackend, quantizerFallbackReason }) => self.postMessage(
-        {
+      .then((result) => {
+        const {
+          pcm, decodeMs, tensorMs, quantizerMs, decoderMs,
+          quantizerBackend, quantizerFallbackReason, decoderFallbackReason,
+          wasmThreads,
+        } = result;
+        self.postMessage({
           type: 'decoded',
           requestId: message.requestId,
           pcm,
@@ -364,9 +631,10 @@ self.addEventListener('message', (event) => {
           quantizerBackend,
           quantizerFallbackReason,
           decoderBackend,
-        },
-        [pcm.buffer],
-      ))
+          decoderFallbackReason,
+          wasmThreads,
+        }, [pcm.buffer]);
+      })
       .catch((error) => self.postMessage({
         type: 'decode-error',
         requestId: message.requestId,

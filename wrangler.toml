@@ -1,2 +1,2 @@
 [assets]
-directory = "../dist/soundbook"
+directory = "./dist/soundbook"

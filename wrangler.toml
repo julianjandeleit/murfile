@@ -1,5 +1,8 @@
 name = "soundbook"
+main = "soundbook/worker.js"
 compatibility_date = "2026-12-01"
 
 [assets]
 directory = "./dist/soundbook"
+binding = "ASSETS"
+run_worker_first = ["/wasm/*"]

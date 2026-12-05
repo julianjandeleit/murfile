@@ -2,7 +2,7 @@ import * as ort from 'onnxruntime-web';
 import { resolveSbacDacProfile } from '../../../../src/sbac-format.js';
 import wasmSimdThreadedUrl from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url';
 import wasmJsepUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm?url';
-import wasmAsyncifyUrl from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url';
+const wasmAsyncifyUrl = new URL('/wasm/onnxruntime-web-1.31.1/ort-wasm-simd-threaded.asyncify.wasm', self.location.origin).href;
 import wasmJspiUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jspi.wasm?url';
 
 let quantizerSession;

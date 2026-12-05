@@ -18,7 +18,7 @@ export default defineConfig({
     exclude: ['onnxruntime-web'],
   },
   resolve: {
-    conditions: ['zbar-inlined', 'module', 'browser'],
+    conditions: ['onnxruntime-web-use-extern-wasm', 'zbar-inlined', 'module', 'browser'],
   },
   server: {
     host: '0.0.0.0',

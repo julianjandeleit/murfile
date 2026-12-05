@@ -18,17 +18,10 @@ const threadingAvailable = self.crossOriginIsolated && typeof SharedArrayBuffer 
 const availableCores = self.navigator.hardwareConcurrency || 4;
 const wasmThreadCount = threadingAvailable ? Math.min(8, Math.max(2, availableCores - 2)) : 1;
 ort.env.wasm.numThreads = wasmThreadCount;
-const wasmBaseUrl = new URL(
+ort.env.wasm.wasmPaths = new URL(
   '/wasm/onnxruntime-web-1.31.1/',
   self.location.origin,
-);
-
-ort.env.wasm.wasmPaths = {
-  'ort-wasm-simd-threaded.wasm': new URL('ort-wasm-simd-threaded.wasm', wasmBaseUrl).href,
-  'ort-wasm-simd-threaded.jsep.wasm': new URL('ort-wasm-simd-threaded.jsep.wasm', wasmBaseUrl).href,
-  'ort-wasm-simd-threaded.asyncify.wasm': new URL('ort-wasm-simd-threaded.asyncify.wasm', wasmBaseUrl).href,
-  'ort-wasm-simd-threaded.jspi.wasm': new URL('ort-wasm-simd-threaded.jspi.wasm', wasmBaseUrl).href,
-};
+).href;
 let activeProfile = null;
 function wasmSessionOptions() {
   return { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };

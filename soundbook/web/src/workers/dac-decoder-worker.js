@@ -1,9 +1,5 @@
 import * as ort from 'onnxruntime-web';
 import { resolveSbacDacProfile } from '../../../../src/sbac-format.js';
-import wasmSimdThreadedUrl from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url';
-import wasmJsepUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm?url';
-const wasmAsyncifyUrl = new URL('/wasm/onnxruntime-web-1.31.1/ort-wasm-simd-threaded.asyncify.wasm', self.location.origin).href;
-import wasmJspiUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jspi.wasm?url';
 
 let quantizerSession;
 let decoderSession;
@@ -22,11 +18,16 @@ const threadingAvailable = self.crossOriginIsolated && typeof SharedArrayBuffer 
 const availableCores = self.navigator.hardwareConcurrency || 4;
 const wasmThreadCount = threadingAvailable ? Math.min(8, Math.max(2, availableCores - 2)) : 1;
 ort.env.wasm.numThreads = wasmThreadCount;
+const wasmBaseUrl = new URL(
+  '/wasm/onnxruntime-web-1.31.1/',
+  self.location.origin,
+);
+
 ort.env.wasm.wasmPaths = {
-  'ort-wasm-simd-threaded.wasm': wasmSimdThreadedUrl,
-  'ort-wasm-simd-threaded.jsep.wasm': wasmJsepUrl,
-  'ort-wasm-simd-threaded.asyncify.wasm': wasmAsyncifyUrl,
-  'ort-wasm-simd-threaded.jspi.wasm': wasmJspiUrl,
+  'ort-wasm-simd-threaded.wasm': new URL('ort-wasm-simd-threaded.wasm', wasmBaseUrl).href,
+  'ort-wasm-simd-threaded.jsep.wasm': new URL('ort-wasm-simd-threaded.jsep.wasm', wasmBaseUrl).href,
+  'ort-wasm-simd-threaded.asyncify.wasm': new URL('ort-wasm-simd-threaded.asyncify.wasm', wasmBaseUrl).href,
+  'ort-wasm-simd-threaded.jspi.wasm': new URL('ort-wasm-simd-threaded.jspi.wasm', wasmBaseUrl).href,
 };
 let activeProfile = null;
 function wasmSessionOptions() {

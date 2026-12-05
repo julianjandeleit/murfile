@@ -12,6 +12,7 @@ let quantizerBackend = 'wasm';
 let quantizerModelBuffer;
 let quantizerFallbackReason = null;
 let decoderModelBuffer;
+let decoderModelName = 'DAC FP32';
 let decoderFallbackReason = null;
 let webgpuBroken = false;
 
@@ -19,7 +20,7 @@ let webgpuBroken = false;
 // operator, so one thread that loses its core to another busy thread stalls all the others.
 const threadingAvailable = self.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
 const availableCores = self.navigator.hardwareConcurrency || 4;
-let wasmThreadCount = threadingAvailable ? Math.min(8, Math.max(2, availableCores - 2)) : 1;
+const wasmThreadCount = threadingAvailable ? Math.min(8, Math.max(2, availableCores - 2)) : 1;
 ort.env.wasm.numThreads = wasmThreadCount;
 ort.env.wasm.wasmPaths = {
   'ort-wasm-simd-threaded.wasm': wasmSimdThreadedUrl,
@@ -28,16 +29,8 @@ ort.env.wasm.wasmPaths = {
   'ort-wasm-simd-threaded.jspi.wasm': wasmJspiUrl,
 };
 let activeProfile = null;
-let allowSpinning = true;
-
-// ORT's thread pool busy-waits between operators by default. That burns the cores other
-// workers (QR scanning) need and heats the phone; allow_spinning=0 lets idle threads sleep.
 function wasmSessionOptions() {
-  return {
-    executionProviders: ['wasm'],
-    graphOptimizationLevel: 'all',
-    extra: { session: { intra_op: { allow_spinning: allowSpinning ? '1' : '0' } } },
-  };
+  return { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
 }
 
 async function sha256Hex(buffer) {
@@ -256,7 +249,84 @@ async function _removedProbeWebGpuMemory(adapter, modelBuffer) {
   }
 }
 
-async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, adapter, initialWebGpuFailure) {
+async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, adapter, initialWebGpuFailure, decoderVariant = 'auto') {
+  if (decoderVariant !== 'auto') {
+    const useFp16 = decoderVariant === 'fp16-mixed';
+    const modelBuffer = useFp16 ? fp16DecoderBuffer : decoderBuffer;
+    const modelName = useFp16 ? 'DAC FP16 mixed' : 'DAC FP32';
+    if (!modelBuffer) {
+      throw new Error(`The selected ${modelName} decoder is not available.`);
+    }
+
+    let webgpuFailure = initialWebGpuFailure;
+    const gpuCandidate = useFp16
+      ? (adapter?.features?.has('shader-f16')
+        ? { buffer: modelBuffer, modelName, backend: 'webgpu-fp16-mixed' }
+        : null)
+      : { buffer: modelBuffer, modelName, backend: 'webgpu-fp32' };
+
+    if (adapter && gpuCandidate) {
+      self.postMessage({ type: 'decoder-initializing', decoderModel: modelName, backend: 'WebGPU' });
+      try {
+        const session = await withTimeout(
+          createWebGpuDecoderSession(gpuCandidate.buffer, profile),
+          45_000,
+          'WebGPU decoder initialization',
+          (lateSession) => lateSession.release(),
+        );
+        decoderBackend = gpuCandidate.backend;
+        decoderFallbackReason = null;
+        return { session, fallbackReason: null };
+      } catch (error) {
+        webgpuBroken = true;
+        webgpuFailure = `${modelName} WebGPU failed: ${error instanceof Error ? error.message : String(error)}`;
+        console.warn('[Soundbook] WebGPU failed; falling back to CPU (WASM):', webgpuFailure);
+      }
+    }
+
+    if (useFp16 && adapter && !adapter.features.has('shader-f16')) {
+      webgpuFailure ??= 'No shader-f16 support on this GPU/browser.';
+    }
+    webgpuFailure ??= 'WebGPU decoder is unavailable.';
+    self.postMessage({
+      type: 'decoder-fallback',
+      decoderModel: modelName,
+      reason: webgpuFailure,
+      wasmThreads: wasmThreadCount,
+    });
+
+    let session;
+    if (useFp16) {
+      let fp16Session;
+      try {
+        fp16Session = await ort.InferenceSession.create(modelBuffer, wasmSessionOptions());
+        const warmupTensor = new ort.Tensor(
+          'float32',
+          new Float32Array(profile.latentChannels * profile.webgpuWindowFrames),
+          [1, profile.latentChannels, profile.webgpuWindowFrames],
+        );
+        let warmupOutput;
+        try {
+          warmupOutput = await fp16Session.run({ z: warmupTensor });
+        } finally {
+          try { warmupOutput?.audio?.dispose(); } catch {}
+          try { warmupTensor.dispose(); } catch {}
+        }
+        session = fp16Session;
+        decoderBackend = 'wasm-fp16';
+      } catch (error) {
+        try { await fp16Session?.release(); } catch {}
+        throw new Error(`The selected FP16 mixed decoder failed on WASM; no FP32 fallback was downloaded: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } else {
+      session = await ort.InferenceSession.create(modelBuffer, wasmSessionOptions());
+      decoderBackend = 'wasm';
+    }
+
+    decoderFallbackReason = webgpuFailure;
+    return { session, fallbackReason: webgpuFailure };
+  }
+
   let webgpuFailure = initialWebGpuFailure;
   // Profiles that ship an FP16 decoder use WebGPU only via FP16 (needs shader-f16)
   // and otherwise run on CPU. FP32 on WebGPU is only used for profiles without FP16.
@@ -328,13 +398,9 @@ async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, a
   return { session, fallbackReason: webgpuFailure };
 }
 
-async function prepare(baseUrl, profileId, requestedThreads, spinning) {
-  allowSpinning = spinning !== false;
-  // Optional override (page URL ?threads=N); only effective before the first session is created.
-  if (threadingAvailable && Number.isInteger(requestedThreads) &&
-      requestedThreads >= 1 && requestedThreads <= 16) {
-    wasmThreadCount = requestedThreads;
-    ort.env.wasm.numThreads = wasmThreadCount;
+async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
+  if (!['auto', 'fp16-mixed', 'fp32'].includes(decoderVariant)) {
+    throw new Error(`Unsupported DAC decoder variant: ${decoderVariant}.`);
   }
   if (quantizerSession) await quantizerSession.release();
   if (decoderSession) await decoderSession.release();
@@ -385,6 +451,9 @@ async function prepare(baseUrl, profileId, requestedThreads, spinning) {
        !/^[0-9a-f]{64}$/i.test(manifest.decoderFp16Sha256 ?? ''))) {
     throw new Error('DAC manifest has invalid FP16 decoder metadata.');
   }
+  if (decoderVariant === 'fp16-mixed' && !hasFp16Decoder) {
+    throw new Error('The FP16 mixed decoder is not listed in this DAC manifest.');
+  }
 
   let webgpuAdapter = null;
   let webgpuFailure = null;
@@ -399,7 +468,7 @@ async function prepare(baseUrl, profileId, requestedThreads, spinning) {
       });
       if (!webgpuAdapter) {
         webgpuFailure = 'No high-performance WebGPU adapter is available.';
-      } else if (hasFp16Decoder && !webgpuAdapter.features.has('shader-f16')) {
+      } else if (decoderVariant !== 'fp32' && hasFp16Decoder && !webgpuAdapter.features.has('shader-f16')) {
         webgpuFailure = 'No shader-f16 support on this GPU/browser; running the FP16 decoder on CPU (WASM) instead of WebGPU.';
       }
     } catch (error) {
@@ -413,25 +482,29 @@ async function prepare(baseUrl, profileId, requestedThreads, spinning) {
     manifest.quantizerSha256,
     'DAC quantizer',
   );
-  const decoderBuffer = await downloadModelAsset(
-    `${origin.href}${profile.decoderFile}?sha256=${manifest.decoderSha256}`,
-    manifest.decoderSha256,
-    'DAC decoder FP32',
-  );
-  decoderModelBuffer = decoderBuffer;
-  const fp16DecoderBuffer = hasFp16Decoder
+  const decoderBuffer = decoderVariant !== 'fp16-mixed'
+    ? await downloadModelAsset(
+      `${origin.href}${profile.decoderFile}?sha256=${manifest.decoderSha256}`,
+      manifest.decoderSha256,
+      'DAC decoder FP32',
+    )
+    : null;
+  const fp16DecoderBuffer = decoderVariant !== 'fp32' && hasFp16Decoder
     ? await downloadModelAsset(
       `${origin.href}${manifest.decoderFp16File}?sha256=${manifest.decoderFp16Sha256}`,
       manifest.decoderFp16Sha256,
       'DAC decoder FP16',
     )
     : null;
+  decoderModelBuffer = decoderVariant === 'fp16-mixed' ? fp16DecoderBuffer : decoderBuffer;
+  decoderModelName = decoderVariant === 'fp16-mixed' ? 'DAC FP16 mixed' : 'DAC FP32';
   const decoder = await createDecoderSession(
     fp16DecoderBuffer,
     decoderBuffer,
     profile,
     webgpuAdapter,
     webgpuFailure,
+    decoderVariant,
   );
   decoderSession = decoder.session;
   decoderFallbackReason = decoder.fallbackReason;
@@ -455,6 +528,7 @@ async function prepare(baseUrl, profileId, requestedThreads, spinning) {
     fallbackReason: decoder.fallbackReason,
     wasmThreads: wasmThreadCount,
     profileId: profile.id,
+    decoderVariant,
   };
 }
 
@@ -490,15 +564,15 @@ async function switchDecoderToWasm(reason) {
   }
 
   if (!decoderModelBuffer) {
-    throw new Error('The FP32 decoder model is unavailable for the WASM fallback.');
+    throw new Error(`The ${decoderModelName} decoder model is unavailable for the WASM fallback.`);
   }
 
   decoderSession = await ort.InferenceSession.create(decoderModelBuffer, wasmSessionOptions());
-  decoderBackend = 'wasm';
+  decoderBackend = decoderModelName === 'DAC FP16 mixed' ? 'wasm-fp16' : 'wasm';
   decoderFallbackReason = reason;
   self.postMessage({
     type: 'decoder-fallback',
-    decoderModel: 'DAC FP32',
+    decoderModel: decoderModelName,
     reason,
     wasmThreads: wasmThreadCount,
   });
@@ -667,7 +741,7 @@ self.addEventListener('message', (event) => {
   const message = event.data;
   if (!message?.type) return;
   if (message.type === 'prepare') {
-    prepare(message.baseUrl, message.profileId, message.threads, message.spinning)
+    prepare(message.baseUrl, message.profileId, message.decoderVariant)
       .then((result) => self.postMessage({ type: 'prepared', ...result }))
       .catch((error) => self.postMessage({
         type: 'prepare-error',

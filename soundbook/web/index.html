@@ -85,6 +85,13 @@
             <div class="panel-heading"><div><div class="eyebrow">OFFLINE</div><h2>Application</h2></div></div>
             <button id="offlineButton" class="button button-secondary" type="button" disabled>Preparing offline app</button>
             <p id="offlineStatus" class="status-detail">The application shell is being checked for offline use.</p>
+            <label for="dacDecoderModel">Decoder model
+              <select id="dacDecoderModel">
+                <option value="auto" selected>Auto</option>
+                <option value="fp16-mixed">FP16 mixed</option>
+                <option value="fp32">FP32</option>
+              </select>
+            </label>
             <button id="dacPrepareButton" class="button button-secondary" type="button" disabled>Dac models unavailable</button>
             <p id="dacStatus" class="status-detail">DAC decoder models have not been prepared.</p>
           </section>

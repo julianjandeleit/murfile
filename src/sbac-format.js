@@ -70,8 +70,8 @@ export function resolveSbacDacProfile(header) {
       codebookSize: 1024,
       latentChannels: 1024,
       quantizerInputType: 'int64',
-      coreFrames: 160,
-      contextFrames: 20,
+      coreFrames: 184,
+      contextFrames: 8,
       webgpuWindowFrames: 200,
     };
   }

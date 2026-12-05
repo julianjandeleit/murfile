@@ -6,7 +6,7 @@ import {
   resolveSbacDacProfile,
 } from '../../../src/sbac-format.js';
 import { populateCameraSelect, requestCameraStream } from '../../../src/browser/camera.js';
-import { AdaptiveScanResolution, DEFAULT_SCAN_WIDTH } from '../../../src/browser/adaptive-scan-resolution.js';
+import { DEFAULT_SCAN_WIDTH } from '../../../src/browser/adaptive-scan-resolution.js';
 import './style.css';
 
 const $ = (id) => document.getElementById(id);
@@ -35,6 +35,7 @@ const elements = {
   offlineButton: $('offlineButton'),
   offlineStatus: $('offlineStatus'),
   dacPrepareButton: $('dacPrepareButton'),
+  dacDecoderModel: $('dacDecoderModel'),
   dacStatus: $('dacStatus'),
   sbacFileInput: $('sbacFileInput'),
   sbacStatus: $('sbacStatus'),
@@ -45,10 +46,7 @@ const decoder = new SoundbookDecoder();
 const qrWorker = new Worker(new URL('../../../web/src/workers/qr-worker.js', import.meta.url), { type: 'module' });
 const dacWorker = new Worker(new URL('./workers/dac-decoder-worker.js', import.meta.url), { type: 'module' });
 const FRAME_INTERVAL_MS = 500;
-const PLAYBACK_SCAN_INTERVAL_MS = 2500;
-
-const scanResolution = new AdaptiveScanResolution();
-let pendingScan = null;
+const PLAYBACK_SCAN_INTERVAL_MS = FRAME_INTERVAL_MS;
 
 let mediaStream;
 let animationFrameId = 0;
@@ -64,13 +62,10 @@ let playbackRequested = false;
 let lastScanError = '';
 let cpuPressureState = 'unavailable';
 let cpuPressureObserver;
-let dacBaselineRealtimeFactor = null;
-let dacSlowdownStreak = 0;
-let dacRecoveryStreak = 0;
-let dacSlowdownLevel = 0;
 const DAC_QR_SCAN_MIN_BUFFER_SECONDS = 3.5;
 const DAC_QR_SCAN_BUFFER_MARGIN_SECONDS = 0.75;
 let estimatedQrWorkDurationMs = 1000;
+let estimatedDacDecodeDurationMs = 3000;
 let qrTaskStartedAt = 0;
 
 function startComputePressureObserver() {
@@ -98,35 +93,8 @@ function getPlaybackScanIntervalMs() {
     : cpuPressureState === 'serious' ? 2500
       : cpuPressureState === 'fair' ? 1500
         : PLAYBACK_SCAN_INTERVAL_MS;
-  const slowdownIntervalMs = PLAYBACK_SCAN_INTERVAL_MS * (2 ** dacSlowdownLevel);
-  return Math.max(pressureIntervalMs, slowdownIntervalMs);
-}
-
-function observeDacRealtimeFactor(factor) {
-  if (!Number.isFinite(factor) || factor <= 0) return;
-  if (dacBaselineRealtimeFactor === null) {
-    dacBaselineRealtimeFactor = factor;
-    return;
-  }
-
-  if (factor < dacBaselineRealtimeFactor * 0.88) {
-    dacSlowdownStreak += 1;
-    dacRecoveryStreak = 0;
-    if (dacSlowdownStreak >= 2) {
-      dacSlowdownLevel = Math.min(2, dacSlowdownLevel + 1);
-      dacSlowdownStreak = 0;
-    }
-  } else if (factor >= dacBaselineRealtimeFactor * 0.95) {
-    dacRecoveryStreak += 1;
-    dacSlowdownStreak = 0;
-    if (dacRecoveryStreak >= 4) {
-      dacSlowdownLevel = Math.max(0, dacSlowdownLevel - 1);
-      dacRecoveryStreak = 0;
-    }
-  } else {
-    dacSlowdownStreak = 0;
-    dacRecoveryStreak = 0;
-  }
+  // At a missing-page gap there is nothing to decode, so scan at full speed.
+  return dacWaitingForMore ? FRAME_INTERVAL_MS : pressureIntervalMs;
 }
 
 function getQueuedAudioSeconds() {
@@ -137,7 +105,7 @@ function getQueuedAudioSeconds() {
 function getRequiredQrScanBufferSeconds() {
   return Math.max(
     DAC_QR_SCAN_MIN_BUFFER_SECONDS,
-    estimatedQrWorkDurationMs / 1000 + DAC_QR_SCAN_BUFFER_MARGIN_SECONDS,
+    (estimatedQrWorkDurationMs + estimatedDacDecodeDurationMs) / 1000 + DAC_QR_SCAN_BUFFER_MARGIN_SECONDS,
   );
 }
 
@@ -168,13 +136,14 @@ function continueDacPlayback() {
   if (!playbackRequested || qrReadbackInProgress || workerBusy || processingQrBatch) {
     return Promise.resolve();
   }
-  if (shouldScanBeforeNextDacDecode()) return Promise.resolve();
+  if (!dacWaitingForMore && shouldScanBeforeNextDacDecode()) return Promise.resolve();
   return pumpDacPlayback();
 }
 
 startComputePressureObserver();
 let dacPrepared = false;
 let dacPreparedProfileId = null;
+let dacPreparedDecoderVariant = null;
 let uploadedDac;
 let dacAudioContext;
 let dacNextFrame = 0;
@@ -299,7 +268,9 @@ function renderStatus() {
   const activeProfileId = firstDacRange
     ? resolveSbacDacProfile(firstDacRange.header).id
     : null;
-  dacPrepared = activeProfileId !== null && activeProfileId === dacPreparedProfileId;
+  dacPrepared = activeProfileId !== null &&
+    activeProfileId === dacPreparedProfileId &&
+    dacPreparedDecoderVariant === elements.dacDecoderModel.value;
   elements.pageCount.textContent = status.pageCount === null
     ? '0 / ?'
     : `${status.completedPages} / ${status.pageCount}`;
@@ -401,7 +372,8 @@ async function loadSbdacFile(file) {
 
   stopCamera();
   elements.resetButton.click();
-  dacPrepared = dacPreparedProfileId === profile.id;
+  dacPrepared = dacPreparedProfileId === profile.id &&
+    dacPreparedDecoderVariant === elements.dacDecoderModel.value;
   uploadedDac = { header: container, tokens, fileName: file.name };
   elements.sbacFileInput.value = '';
   elements.dacPrepareButton.hidden = false;
@@ -433,7 +405,6 @@ async function startCamera() {
   selectedCameraId = await populateCameraSelect(elements.cameraSelect, selectedCameraId);
   elements.cameraSelect.disabled = true;
   lastFrameAt = 0;
-  scanResolution.reset();
   animationFrameId = requestAnimationFrame(scanLoop);
 }
 
@@ -466,22 +437,14 @@ async function submitFrame() {
   let bitmap;
   try {
     // Resize natively before transfer: a full 4K frame copied into the worker is very slow on phones.
-    const forcedWidth = Number(new URLSearchParams(location.search).get('scanwidth')) ||
-      (new URLSearchParams(location.search).get('adaptive') === '1' ? 0 : DEFAULT_SCAN_WIDTH);
-    const plan = forcedWidth
-      ? { width: Math.min(forcedWidth, sourceWidth), isHighResolutionProbe: false }
-      : scanResolution.next(sourceWidth);
-    const resizeOptions = plan.width < sourceWidth
+    const scanWidth = Math.min(DEFAULT_SCAN_WIDTH, sourceWidth);
+    const resizeOptions = scanWidth < sourceWidth
       ? {
-        resizeWidth: plan.width,
-        resizeHeight: Math.round(elements.video.videoHeight * plan.width / sourceWidth),
+        resizeWidth: scanWidth,
+        resizeHeight: Math.round(elements.video.videoHeight * scanWidth / sourceWidth),
         resizeQuality: 'high',
       }
       : undefined;
-    pendingScan = {
-      sourceWidth,
-      isHighResolutionProbe: plan.isHighResolutionProbe,
-    };
     bitmap = await createImageBitmap(elements.video, resizeOptions);
     const captureDurationMs = performance.now() - captureStartedAt;
     if (!mediaStream) {
@@ -561,15 +524,6 @@ qrWorker.addEventListener('message', (event) => {
       `QR worker ${Math.round(workerDurationMs)} ms · handoff ${Math.round(workerHandoffMs)} ms · ` +
       `${message.totalSymbols} QR found / ${(message.texts || []).length} decoded / ${pctCount} PCT1 · ` +
       `${Math.round(roundTripMs)} ms total`;
-    if (pendingScan) {
-      scanResolution.observe({
-        sourceWidth: pendingScan.sourceWidth,
-        scanWidth: message.scanWidth,
-        isHighResolutionProbe: pendingScan.isHighResolutionProbe,
-        symbolCount: message.totalSymbols,
-        smallestSymbolSide: message.smallestSymbolSide ?? 0,
-      });
-    }
     processingQrBatch = true;
     const qrBatchStartedAt = performance.now();
     void handleQrTexts(message.texts || []).catch((error) => {
@@ -706,16 +660,18 @@ dacWorker.addEventListener('message', (event) => {
   if (event.data?.type === 'prepared') {
     dacPrepared = true;
     dacPreparedProfileId = event.data.profileId;
+    dacPreparedDecoderVariant = event.data.decoderVariant ?? 'auto';
+    elements.dacDecoderModel.disabled = false;
     elements.dacPrepareButton.disabled = true;
     elements.dacPrepareButton.textContent = 'DAC models ready';
     const quantizerLabel = `${(event.data.quantizerBackend ?? 'wasm').toUpperCase()} quantizer`;
-    const decoderLabel = event.data.decoderBackend === 'wasm'
-      ? `DAC FP32 model via ${event.data.wasmThreads ?? 1}-thread WASM`
+    const decoderLabel = event.data.decoderBackend === 'wasm' || event.data.decoderBackend === 'wasm-fp16'
+      ? `DAC ${event.data.decoderBackend === 'wasm-fp16' ? 'FP16 mixed' : 'FP32'} model via ${event.data.wasmThreads ?? 1}-thread WASM`
       : `${event.data.decoderBackend.toUpperCase()} decoder`;
     const wasmThreadWarning = (event.data.wasmThreads ?? 1) < 2
       ? ' Threaded WASM is unavailable because this page is not cross-origin isolated; COOP/COEP headers are required.'
       : '';
-    const decoderWarning = event.data.decoderBackend === 'wasm'
+    const decoderWarning = event.data.decoderBackend === 'wasm' || event.data.decoderBackend === 'wasm-fp16'
       ? ` GPU unavailable: ${event.data.fallbackReason ?? 'decoder unavailable'}.${wasmThreadWarning}`
       : (event.data.fallbackReason ? ` ${event.data.fallbackReason}` : '');
     elements.dacStatus.textContent =
@@ -747,6 +703,7 @@ dacWorker.addEventListener('message', (event) => {
   } else if (event.data?.type === 'prepare-error') {
     elements.dacPrepareButton.disabled = false;
     elements.dacPrepareButton.textContent = 'Retry DAC preparation';
+    elements.dacDecoderModel.disabled = false;
     elements.dacStatus.textContent = `DAC preparation failed: ${event.data.message}`;
   } else if (event.data?.type === 'decode-error') {
     pendingDacDecodes.delete(event.data.requestId);
@@ -760,6 +717,9 @@ dacWorker.addEventListener('message', (event) => {
       ? performance.now() - pending.submittedAt
       : 0;
     const dacOutsideWorkerMs = dacRoundTripMs - event.data.decodeMs;
+    if (dacRoundTripMs > 0) {
+      estimatedDacDecodeDurationMs = estimatedDacDecodeDurationMs * 0.5 + dacRoundTripMs * 0.5;
+    }
     pendingDacDecodes.delete(event.data.requestId);
     dacDecodeInProgress = false;
     if (!pending || !playbackRequested || pending.direct !== Boolean(uploadedDac)) return;
@@ -785,14 +745,13 @@ dacWorker.addEventListener('message', (event) => {
     }
     const coreDurationSeconds = coreSamples / pending.sampleRate;
     const realtimeFactor = coreDurationSeconds / (event.data.decodeMs / 1000);
-    observeDacRealtimeFactor(realtimeFactor);
     const wasmThreadWarning = (event.data.wasmThreads ?? 1) < 2
       ? ' Threaded WASM is unavailable because this page is not cross-origin isolated; COOP/COEP headers are required.'
       : '';
-    const decoderLabel = event.data.decoderBackend === 'wasm'
-      ? `DAC FP32 decoder via ${event.data.wasmThreads ?? 1}-thread WASM`
+    const decoderLabel = event.data.decoderBackend === 'wasm' || event.data.decoderBackend === 'wasm-fp16'
+      ? `DAC ${event.data.decoderBackend === 'wasm-fp16' ? 'FP16 mixed' : 'FP32'} decoder via ${event.data.wasmThreads ?? 1}-thread WASM`
       : `${event.data.decoderBackend.toUpperCase()} decoder`;
-    const decoderWarning = event.data.decoderBackend === 'wasm'
+    const decoderWarning = event.data.decoderBackend === 'wasm' || event.data.decoderBackend === 'wasm-fp16'
       ? ` GPU unavailable: ${event.data.decoderFallbackReason ?? 'decoder unavailable'}.${wasmThreadWarning}`
       : (event.data.decoderFallbackReason ? ` ${event.data.decoderFallbackReason}` : '');
     elements.dacStatus.textContent =
@@ -987,10 +946,34 @@ async function prepareOfflineShell() {
     'The application shell is prepared. Track playback data remains QR-only and is not cached.';
 }
 
+elements.dacDecoderModel.addEventListener('change', () => {
+  playbackRequested = false;
+  clearTimeout(dacPumpTimer);
+  for (const source of dacSources) source.stop();
+  dacSources.clear();
+  pendingDacDecodes.clear();
+  dacDecodeInProgress = false;
+  dacPumpStarting = false;
+  dacWaitingForMore = false;
+  dacNextFrame = 0;
+  dacScheduledUntil = 0;
+  dacFinished = false;
+  if (dacAudioContext?.state === 'running') void dacAudioContext.suspend();
+  dacPrepared = false;
+  dacPreparedProfileId = null;
+  dacPreparedDecoderVariant = null;
+  elements.dacPrepareButton.disabled = false;
+  elements.dacPrepareButton.textContent = 'Prepare DAC models';
+  elements.dacStatus.textContent = 'Decoder selection changed. Prepare the DAC decoder again.';
+  updateUploadedDacUi();
+  updatePlaybackUi(decoder.status);
+});
+
 elements.dacPrepareButton.addEventListener('click', () => {
  void (async () => {
    elements.dacPrepareButton.disabled = true;
    elements.dacPrepareButton.textContent = 'Preparing DAC models';
+   elements.dacDecoderModel.disabled = true;
    const storage = navigator.storage;
    let storageNote = '';
    if (storage?.estimate) {
@@ -1007,19 +990,20 @@ elements.dacPrepareButton.addEventListener('click', () => {
    const profile = resolveSbacDacProfile(firstRange.header);
    dacPrepared = false;
    dacPreparedProfileId = null;
+   dacPreparedDecoderVariant = null;
    elements.dacStatus.textContent =
      `Downloading and validating pinned ${profile.modelType} DAC ONNX artifacts…${storageNote}`;
    dacWorker.postMessage({
      type: 'prepare',
      baseUrl: '/murfile/soundbook/models/',
-     threads: Number(new URLSearchParams(location.search).get('threads')) || undefined,
-     spinning: new URLSearchParams(location.search).get('spin') !== '0',
      profileId: profile.id,
+     decoderVariant: elements.dacDecoderModel.value,
    });
  })().catch((error) => {
    elements.dacPrepareButton.disabled = false;
    elements.dacPrepareButton.textContent = 'Retry DAC preparation';
    elements.dacStatus.textContent = `Could not prepare DAC storage: ${error.message}`;
+   elements.dacDecoderModel.disabled = false;
  });
 });
 

@@ -9,10 +9,6 @@ prepareZXingModule({
   },
 });
 
-function distance(a, b) {
-  return Math.hypot(a.x - b.x, a.y - b.y);
-}
-
 const scanCanvas = new OffscreenCanvas(1, 1);
 const scanContext = scanCanvas.getContext('2d', { willReadFrequently: true });
 
@@ -52,13 +48,6 @@ self.addEventListener('message', async (event) => {
       tryDownscale: true,
     });
     const scanDurationMs = performance.now() - scanStartedAt;
-    const symbolSides = results
-      .filter((result) => result.position)
-      .map(({ position: p }) => (
-        distance(p.topLeft, p.topRight) + distance(p.topRight, p.bottomRight) +
-        distance(p.bottomRight, p.bottomLeft) + distance(p.bottomLeft, p.topLeft)
-      ) / 4);
-    const smallestSymbolSide = symbolSides.length ? Math.min(...symbolSides) : 0;
     const texts = results
       .filter((result) => !result.error && typeof result.text === 'string' && result.text.length > 0)
       .map((result) => result.text);
@@ -76,7 +65,6 @@ self.addEventListener('message', async (event) => {
       readDurationMs,
       scanDurationMs,
       totalSymbols: results.length,
-      smallestSymbolSide,
       texts,
     });
   } catch (error) {

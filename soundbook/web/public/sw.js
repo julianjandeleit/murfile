@@ -1,8 +1,8 @@
 const CACHE_NAME = 'soundbook-shell-v2';
 const SHELL_URLS = [
-  '/murfile/soundbook/',
-  '/murfile/soundbook/manifest.webmanifest',
-  '/murfile/soundbook/icon.svg',
+  '/',
+  '/manifest.webmanifest',
+  '/icon.svg',
 ];
 
 function isHtmlWasmResponse(url, response) {
@@ -66,8 +66,8 @@ self.addEventListener('fetch', (event) => {
       if (cached) return cached;
       return fetch(event.request).then(async (response) => {
         if (response.ok &&
-            url.pathname.startsWith('/murfile/soundbook/') &&
-            url.pathname !== '/murfile/soundbook/sw.js' &&
+            url.pathname.startsWith('/') &&
+            url.pathname !== '/sw.js' &&
             !isHtmlWasmResponse(url, response)) {
           const copy = response.clone();
           await caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
@@ -75,7 +75,7 @@ self.addEventListener('fetch', (event) => {
         return response;
       }).catch(() => {
         if (event.request.mode === 'navigate') {
-          return caches.match('/murfile/soundbook/');
+          return caches.match('/');
         }
         return Response.error();
       });

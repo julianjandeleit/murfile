@@ -995,7 +995,7 @@ elements.dacPrepareButton.addEventListener('click', () => {
      `Downloading and validating pinned ${profile.modelType} DAC ONNX artifacts…${storageNote}`;
    dacWorker.postMessage({
      type: 'prepare',
-     baseUrl: '/murfile/soundbook/models/',
+     baseUrl: '/models/',
      profileId: profile.id,
      decoderVariant: elements.dacDecoderModel.value,
    });
@@ -1016,7 +1016,7 @@ elements.offlineButton.addEventListener('click', () => {
 });
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/murfile/soundbook/sw.js')
+  navigator.serviceWorker.register('/sw.js')
     .then(() => navigator.serviceWorker.ready)
     .then(() => {
       elements.offlineButton.disabled = false;

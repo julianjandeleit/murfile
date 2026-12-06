@@ -1,4 +1,4 @@
-const CACHE_NAME = 'soundbook-shell-v4';
+const CACHE_NAME = 'soundbook-shell-v5';
 const SHELL_URLS = [
   '/',
   '/manifest.webmanifest',
@@ -80,6 +80,26 @@ self.addEventListener('fetch', (event) => {
           const cached = await cache.match(event.request);
           return cached || Response.error();
         }
+      }),
+    );
+    return;
+  }
+
+  // Always fetch document navigations so deployments can update hashed asset URLs.
+  // Keep the latest HTML in the shell cache for offline fallback.
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request).then(async (response) => {
+        if (response.ok) {
+          const cache = await caches.open(CACHE_NAME);
+          await cache.put(event.request, response.clone());
+        }
+        return response;
+      }).catch(async () => {
+        const cache = await caches.open(CACHE_NAME);
+        return (await cache.match(event.request)) ||
+          (await cache.match('/')) ||
+          Response.error();
       }),
     );
     return;

@@ -1,8 +1,4 @@
 import { resolveSbacDacProfile } from '../../../../src/sbac-format.js';
-import wasmSimdThreadedUrl from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url';
-import wasmSimdThreadedMjsUrl from 'onnxruntime-web/ort-wasm-simd-threaded.mjs?url';
-import wasmJsepUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm?url';
-import wasmJsepMjsUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jsep.mjs?url';
 
 let ort;
 
@@ -34,9 +30,25 @@ async function loadOrtRuntime(useWebGpu) {
     : await import('onnxruntime-web/wasm');
 
   ort.env.wasm.numThreads = wasmThreadCount;
-  ort.env.wasm.wasmPaths = useWebGpu
-    ? { mjs: wasmJsepMjsUrl, wasm: wasmJsepUrl }
-    : { mjs: wasmSimdThreadedMjsUrl, wasm: wasmSimdThreadedUrl };
+
+  const runtimeBase = new URL(
+    '/wasm/onnxruntime-web-1.31.1/',
+    self.location.origin,
+  );
+  const runtimeFiles = useWebGpu
+    ? {
+      mjs: 'ort-wasm-simd-threaded.jsep.mjs',
+      wasm: 'ort-wasm-simd-threaded.jsep.wasm',
+    }
+    : {
+      mjs: 'ort-wasm-simd-threaded.mjs',
+      wasm: 'ort-wasm-simd-threaded.wasm',
+    };
+
+  ort.env.wasm.wasmPaths = {
+    mjs: new URL(runtimeFiles.mjs, runtimeBase).href,
+    wasm: new URL(runtimeFiles.wasm, runtimeBase).href,
+  };
 }
 
 async function sha256Hex(buffer) {

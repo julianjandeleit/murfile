@@ -156,6 +156,12 @@ The reader verifies the exported model files before loading them in a Web Worker
 
 Camera QR scanning uses ZXing-WASM in a dedicated worker. It restricts decoding to QR codes, requests up to nine symbols per frame, and enables `tryHarder` and `tryDownscale`. Rotation and inversion retries are disabled. Camera frames are prepared using an `OffscreenCanvas` in the worker. This is the tested configuration for Soundbook's multi-QR pages.
 
+### Playback speed and browser DevTools
+
+Open browser DevTools (F12) are a common reason for sub-real-time playback. They can slow down WASM decoding noticeably, especially with multithreaded WebAssembly and console output from the decoder worker. Real-time playback is not possible while DevTools are open. The reader shows a large red warning banner when it detects docked DevTools. Close DevTools and reload before judging decoder speed or comparing builds.
+
+Detection is a heuristic based on the window size. It does not detect DevTools opened in a separate window, so close those as well.
+
 ## Build and host online
 
 Recommended: build with one script that runs the same steps locally and in Cloudflare:

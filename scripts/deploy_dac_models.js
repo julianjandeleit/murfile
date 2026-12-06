@@ -229,6 +229,42 @@ async function uploadFile(file, destination, password) {
   console.log(`  Uploaded successfully (${response.status}).`);
 }
 
+async function purgeCloudflareModelCache() {
+  const token = process.env.MODEL_CACHE_PURGE_TOKEN;
+
+  if (!token) {
+    fail("MODEL_CACHE_PURGE_TOKEN is not configured locally.");
+  }
+
+  const endpoint = new URL(
+    "/_internal/purge-model-cache",
+    process.env.SOUNDBOOK_PUBLIC_URL || "https://soundbook.jandeleit.org",
+  );
+
+  console.log("Purging Cloudflare model cache...");
+
+  let response;
+
+  try {
+    response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  } catch (error) {
+    fail(`Could not contact Cloudflare: ${error.message}`);
+  }
+
+  const details = await response.text();
+
+  if (!response.ok) {
+    fail(`Cloudflare cache purge failed: HTTP ${response.status}: ${details}`);
+  }
+
+  console.log(`Cloudflare cache purged: ${details}`);
+}
+
 async function main() {
   const shareUrl = process.argv[2];
 
@@ -242,6 +278,10 @@ async function main() {
   const destination = parseShareUrl(shareUrl);
   const password = process.env.NEXTCLOUD_SHARE_PASSWORD || '';
 
+  if (!process.env.MODEL_CACHE_PURGE_TOKEN) {
+    fail("Set MODEL_CACHE_PURGE_TOKEN before deploying.");
+  }
+
   runExport();
 
   console.log('\n=== Validating exported models ===\n');
@@ -254,6 +294,9 @@ async function main() {
   for (const file of files) {
     await uploadFile(file, destination, password);
   }
+
+  console.log('\n=== Purging Cloudflare model cache ===\n');
+  await purgeCloudflareModelCache();
 
   console.log('\n=== DAC deployment complete ===');
   console.log(`Uploaded ${files.length} files.`);

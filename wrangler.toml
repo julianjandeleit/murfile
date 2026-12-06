@@ -5,4 +5,8 @@ compatibility_date = "2026-12-01"
 [assets]
 directory = "./dist/soundbook"
 binding = "ASSETS"
-run_worker_first = ["/wasm/*", "/models/*"]
+run_worker_first = ["/wasm/*", "/models/*", "/_internal/*"]
+
+[cache]
+enabled = true
+cross_version_cache = true

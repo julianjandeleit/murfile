@@ -6,6 +6,9 @@ const NEXTCLOUD_BASE = "https://cloud.majahome.ddnss.de/";
 const MODEL_PREFIX = "/models/";
 
 const CACHE_TTL = 31_536_000;
+const MODEL_BROWSER_CACHE_TTL = 300;
+const MODEL_CACHE_TAG = "soundbook-dac-models";
+const CACHE_PURGE_PATH = "/_internal/purge-model-cache";
 
 const WASM_FILES = new Set([
   "ort-wasm-simd-threaded.wasm",
@@ -87,12 +90,6 @@ async function serveModel(request, env, filename) {
 
   const headers = new Headers();
 
-  // Preserve partial downloads and resumable model requests.
-  for (const name of ["Range", "If-Range"]) {
-    const value = request.headers.get(name);
-    if (value) headers.set(name, value);
-  }
-
   if (env.NEXTCLOUD_SHARE_PASSWORD) {
     headers.set(
       "Authorization",
@@ -136,8 +133,15 @@ async function serveModel(request, env, filename) {
       : "application/octet-stream",
   );
 
-  // Avoid stale model versions after a new upload.
-  responseHeaders.set("Cache-Control", "no-store");
+  responseHeaders.set(
+    "Cache-Control",
+    `public, max-age=${MODEL_BROWSER_CACHE_TTL}`,
+  );
+  responseHeaders.set(
+    "Cloudflare-CDN-Cache-Control",
+    `public, max-age=${CACHE_TTL}`,
+  );
+  responseHeaders.set("Cache-Tag", MODEL_CACHE_TAG);
   responseHeaders.set("Cross-Origin-Resource-Policy", "same-origin");
 
   return new Response(
@@ -149,9 +153,51 @@ async function serveModel(request, env, filename) {
   );
 }
 
+async function handleModelCachePurge(request, env, ctx) {
+  if (request.method !== "POST") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { Allow: "POST" },
+    });
+  }
+
+  const expectedToken = env.MODEL_CACHE_PURGE_TOKEN;
+
+  if (!expectedToken) {
+    return new Response("Cache purge token is not configured.", {
+      status: 503,
+    });
+  }
+
+  if (request.headers.get("Authorization") !== `Bearer ${expectedToken}`) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
+  try {
+    await ctx.cache.purge({ tags: [MODEL_CACHE_TAG] });
+  } catch (error) {
+    console.error("Model cache purge failed:", error);
+    return new Response("Cache purge failed.", { status: 500 });
+  }
+
+  return new Response(
+    JSON.stringify({ ok: true, purged: MODEL_CACHE_TAG }),
+    {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      },
+    },
+  );
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    if (url.pathname === CACHE_PURGE_PATH) {
+      return handleModelCachePurge(request, env, ctx);
+    }
 
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("Method Not Allowed", {

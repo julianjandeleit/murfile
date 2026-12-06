@@ -1,4 +1,4 @@
-const CACHE_NAME = 'soundbook-shell-v7';
+const CACHE_NAME = 'soundbook-shell-v8';
 const SHELL_URLS = [
   '/',
   '/manifest.webmanifest',
@@ -106,6 +106,11 @@ self.addEventListener('fetch', (event) => {
     );
     return;
   }
+
+  // Model files are large and are cached by the HTTP cache / Cloudflare. Never buffer them
+  // through the service worker: cache.put() below is awaited before the response is returned,
+  // so the page would get no response headers until the whole model had been stored.
+  if (url.pathname.startsWith('/models/')) return;
 
   event.respondWith(
     caches.open(CACHE_NAME).then((cache) => cache.match(event.request)).then((cached) => {

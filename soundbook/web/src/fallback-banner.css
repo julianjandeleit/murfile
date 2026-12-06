@@ -1,0 +1,23 @@
+.cpu-fallback-banner {
+  position: sticky;
+  top: 0;
+  z-index: 1000;
+  margin: 0;
+  padding: 0.75rem 1rem;
+  background: #b00020;
+  color: #fff;
+  font-weight: 600;
+  line-height: 1.35;
+  border-bottom: 3px solid #ffb4a9;
+}
+
+.cpu-fallback-banner[hidden] {
+  display: none;
+}
+
+.cpu-fallback-banner small {
+  display: block;
+  margin-top: 0.25rem;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}

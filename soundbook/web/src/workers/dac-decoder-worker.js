@@ -123,8 +123,20 @@ async function sha256Hex(buffer) {
 }
 
 async function downloadModelAsset(url, expectedHash, name) {
-  const response = await fetch(url);
   postPrepareStage(`Connecting to ${name}`, 'Requesting the model artifact from storage…');
+  const connectController = new AbortController();
+  const connectTimer = setTimeout(() => connectController.abort(), 90_000);
+  let response;
+  try {
+    response = await fetch(url, { signal: connectController.signal });
+  } catch (error) {
+    if (connectController.signal.aborted) {
+      throw new Error(`${name}: no response from storage after 90 seconds.`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(connectTimer);
+  }
   if (!response.ok) throw new Error(`Could not download ${name}: ${response.status}.`);
 
   const contentLengthHeader = response.headers.get('content-length');
@@ -234,6 +246,11 @@ function tensorFromCodes(codes, frameCount, tensorFrameCount, profile) {
 }
 
 function withTimeout(promise, timeoutMs, operation, cleanupLateResult) {
+  // Cold WebGPU shader compilation on a fresh origin can take minutes on phones; a 45 s limit
+  // abandons a compile that would have succeeded and drops to the much slower WASM decoder.
+  if (operation === 'WebGPU decoder initialization') {
+    timeoutMs = Math.max(timeoutMs, 600_000);
+  }
   let timedOut = false;
   let timeoutId;
   const task = Promise.resolve(promise);
@@ -434,7 +451,7 @@ async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, a
       decoderBackend = useFp16 ? 'wasm-fp16' : 'wasm';
     } catch (error) {
       if (useFp16) {
-        throw new Error(`The selected FP16 mixed decoder failed on WASM; no FP32 fallback was downloaded: ${error instanceof Error ? error.message : String(error)}`);
+        throw new Error(`The selected FP16 mixed decoder failed on WASM; no FP32 fallback was downloaded (WebGPU: ${webgpuFailure}): ${error instanceof Error ? error.message : String(error)}`);
       }
       throw error;
     }

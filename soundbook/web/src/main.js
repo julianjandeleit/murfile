@@ -8,6 +8,7 @@ import {
 import { populateCameraSelect, requestCameraStream } from '../../../src/browser/camera.js';
 import { DEFAULT_SCAN_WIDTH } from '../../../src/browser/adaptive-scan-resolution.js';
 import './style.css';
+import './fallback-banner.css';
 
 const $ = (id) => document.getElementById(id);
 const elements = {
@@ -49,6 +50,30 @@ const elements = {
 };
 
 const decoder = new SoundbookDecoder();
+
+// Permanent (not dismissible) warning while the audio decoder runs on the CPU instead of the GPU.
+const cpuFallbackBanner = document.createElement('div');
+cpuFallbackBanner.className = 'cpu-fallback-banner';
+cpuFallbackBanner.setAttribute('role', 'alert');
+cpuFallbackBanner.hidden = true;
+document.body.prepend(cpuFallbackBanner);
+
+function showCpuFallbackBanner(reason) {
+  const title = document.createElement('div');
+  title.textContent = '⚠ GPU decoder not in use — running on CPU (WASM). Playback will likely be too slow for real time.';
+  cpuFallbackBanner.replaceChildren(title);
+  if (reason) {
+    const detail = document.createElement('small');
+    detail.textContent = `Reason: ${reason}`;
+    cpuFallbackBanner.append(detail);
+  }
+  cpuFallbackBanner.hidden = false;
+}
+
+function hideCpuFallbackBanner() {
+  cpuFallbackBanner.hidden = true;
+  cpuFallbackBanner.replaceChildren();
+}
 const qrWorker = new Worker(new URL('../../../web/src/workers/qr-worker.js', import.meta.url), { type: 'module' });
 const dacWorker = new Worker(new URL('./workers/dac-decoder-worker.js', import.meta.url), { type: 'module' });
 const FRAME_INTERVAL_MS = 500;
@@ -736,6 +761,11 @@ dacWorker.addEventListener('message', (event) => {
     dacPrepared = true;
     dacPreparedProfileId = event.data.profileId;
     dacPreparedDecoderVariant = event.data.decoderVariant ?? 'auto';
+    if (event.data.decoderBackend === 'wasm' || event.data.decoderBackend === 'wasm-fp16') {
+      showCpuFallbackBanner(event.data.fallbackReason ?? 'decoder unavailable');
+    } else {
+      hideCpuFallbackBanner();
+    }
     elements.dacDecoderModel.disabled = false;
     elements.dacPrepareButton.disabled = true;
     elements.dacPrepareButton.textContent = 'DAC models ready';
@@ -798,6 +828,7 @@ dacWorker.addEventListener('message', (event) => {
       event.data.reason || 'The decoder is being moved to the CPU backend.',
     );
     const threads = event.data.wasmThreads ?? 1;
+    showCpuFallbackBanner(event.data.reason);
     const threadWarning = threads < 2
       ? ' Multi-threading is unavailable because cross-origin isolation or SharedArrayBuffer is missing.'
       : '';
@@ -1101,6 +1132,7 @@ elements.dacPrepareButton.addEventListener('click', () => {
  void (async () => {
    elements.dacPrepareButton.disabled = true;
    elements.dacPrepareButton.textContent = 'Preparing DAC models';
+   hideCpuFallbackBanner();
    dacPreparing = true;
    startDacPreparationProgress(
      'Preparing DAC models',

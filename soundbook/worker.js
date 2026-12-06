@@ -23,6 +23,7 @@ const MODEL_FILES = new Set([
   "dac_16k_quantizer.onnx",
   "dac_16k_decoder.onnx",
   "dac_16k_decoder_fp16.onnx",
+  "dac_16k_decoder_fp16.ort",
 ]);
 
 function base64Utf8(value) {

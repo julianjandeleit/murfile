@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,11 @@ function parseArgs(argv) {
       options.fp16 = true;
       continue;
     }
+    if (name === '--ort-fp16') {
+      if (options.ort_fp16) throw new Error('--ort-fp16 may only be specified once.');
+      options.ort_fp16 = true;
+      continue;
+    }
     if (!['--weights', '--out', '--python', '--frame-count', '--sample-rate'].includes(name)) {
       throw new Error(`Unknown option: ${name}`);
     }
@@ -28,7 +33,7 @@ function parseArgs(argv) {
     index += 1;
   }
   if (!options.weights || !options.out) {
-    throw new Error('Usage: npm run export:dac-onnx -- --weights <checkpoint-file-or-model-directory> --out <directory> [--sample-rate 16000|44100] [--python <executable>] [--fp16]');
+    throw new Error('Usage: npm run export:dac-onnx -- --weights <checkpoint-file-or-model-directory> --out <directory> [--sample-rate 16000|44100] [--python <executable>] [--fp16] [--ort-fp16]');
   }
   return options;
 }
@@ -57,6 +62,9 @@ async function main() {
   const sampleRate = Number(options.sample_rate ?? '16000');
   if (![16000, 44100].includes(sampleRate)) {
     throw new Error('--sample-rate must be 16000 or 44100.');
+  }
+  if (options.ort_fp16 && (!options.fp16 || sampleRate !== 16000)) {
+    throw new Error('--ort-fp16 requires --fp16 and --sample-rate 16000.');
   }
 
   const script = fileURLToPath(new URL('./export_dac_onnx.py', import.meta.url));
@@ -111,6 +119,35 @@ async function main() {
     latentChannels: 1024,
     quantizerInputType: 'int32',
   };
+  let ortFp16Path;
+  if (options.ort_fp16) {
+    const fp16Path = join(output, `${prefix}_decoder_fp16.onnx`);
+    console.log('\n=== Converting FP16 decoder to ORT format ===\n');
+    const ortPython = process.env.DAC_ORT_PYTHON ?? python;
+    const conversion = spawnSync(ortPython, [
+      '-m',
+      'onnxruntime.tools.convert_onnx_models_to_ort',
+      fp16Path,
+      '--optimization_style',
+      'Fixed',
+    ], {
+      cwd: output,
+      stdio: 'inherit',
+    });
+    if (conversion.error) {
+      throw new Error(`Could not run ONNX Runtime ORT converter: ${conversion.error.message}`);
+    }
+    if (conversion.status !== 0) {
+      throw new Error('FP16 ORT conversion failed. Check the separate DAC_ORT_PYTHON environment and requirements-dac-ort.txt.');
+    }
+    ortFp16Path = fp16Path.replace(/\.onnx$/i, '.ort');
+    const ortInfo = await stat(ortFp16Path);
+    if (!ortInfo.isFile() || ortInfo.size === 0) {
+      throw new Error(`ORT converter did not produce a valid model: ${ortFp16Path}`);
+    }
+    console.log(`ORT model created: ${ortFp16Path} (${(ortInfo.size / 1_048_576).toFixed(1)} MiB)`);
+  }
+
   const manifest = {
     ...profile,
     weightsSha256: modelSha256,
@@ -119,6 +156,10 @@ async function main() {
     ...(options.fp16 ? {
       decoderFp16File: `${prefix}_decoder_fp16.onnx`,
       decoderFp16Sha256: await sha256File(join(output, `${prefix}_decoder_fp16.onnx`)),
+    } : {}),
+    ...(options.ort_fp16 ? {
+      decoderFp16OrtFile: `${prefix}_decoder_fp16.ort`,
+      decoderFp16OrtSha256: await sha256File(ortFp16Path),
     } : {}),
     exportFrameCount: Number(frameCount),
     opset: 17,

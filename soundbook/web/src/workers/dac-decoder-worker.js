@@ -320,9 +320,11 @@ async function _removedProbeWebGpuMemory(adapter, modelBuffer) {
 
 async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, adapter, initialWebGpuFailure, decoderVariant = 'auto', loadFp32Decoder = null) {
   if (decoderVariant !== 'auto') {
-    const useFp16 = decoderVariant === 'fp16-mixed';
+    const useFp16 = decoderVariant === 'fp16-mixed' || decoderVariant === 'fp16-mixed-ort';
     const modelBuffer = useFp16 ? fp16DecoderBuffer : decoderBuffer;
-    const modelName = useFp16 ? 'DAC FP16 mixed' : 'DAC FP32';
+    const modelName = useFp16
+      ? decoderVariant === 'fp16-mixed-ort' ? 'DAC FP16 mixed ORT' : 'DAC FP16 mixed'
+      : 'DAC FP32';
     if (!modelBuffer) {
       throw new Error(`The selected ${modelName} decoder is not available.`);
     }
@@ -452,7 +454,7 @@ async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, a
 }
 
 async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
-  if (!['auto', 'fp16-mixed', 'fp32'].includes(decoderVariant)) {
+  if (!['auto', 'fp16-mixed', 'fp16-mixed-ort', 'fp32'].includes(decoderVariant)) {
     throw new Error(`Unsupported DAC decoder variant: ${decoderVariant}.`);
   }
   if (quantizerSession) await quantizerSession.release();
@@ -505,9 +507,24 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
        !/^[0-9a-f]{64}$/i.test(manifest.decoderFp16Sha256 ?? ''))) {
     throw new Error('DAC manifest has invalid FP16 decoder metadata.');
   }
+
+  const hasFp16OrtDecoder = manifest.decoderFp16OrtFile !== undefined ||
+    manifest.decoderFp16OrtSha256 !== undefined;
+  if (hasFp16OrtDecoder &&
+      (manifest.decoderFp16OrtFile !== 'dac_16k_decoder_fp16.ort' ||
+       !/^[0-9a-f]{64}$/i.test(manifest.decoderFp16OrtSha256 ?? ''))) {
+    throw new Error('DAC manifest has invalid FP16 ORT decoder metadata.');
+  }
+
   if (decoderVariant === 'fp16-mixed' && !hasFp16Decoder) {
     throw new Error('The FP16 mixed decoder is not listed in this DAC manifest.');
   }
+  if (decoderVariant === 'fp16-mixed-ort' && !hasFp16OrtDecoder) {
+    throw new Error('The experimental FP16 ORT decoder is not listed in this DAC manifest.');
+  }
+  const selectedHasFp16Decoder = decoderVariant === 'fp16-mixed-ort'
+    ? hasFp16OrtDecoder
+    : hasFp16Decoder;
 
   postPrepareStage('Checking WebGPU support', 'Requesting a GPU adapter and checking the features required by this decoder…');
   let webgpuAdapter = null;
@@ -523,7 +540,7 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
       });
       if (!webgpuAdapter) {
         webgpuFailure = 'No high-performance WebGPU adapter is available.';
-      } else if (decoderVariant !== 'fp32' && hasFp16Decoder && !webgpuAdapter.features.has('shader-f16')) {
+      } else if (decoderVariant !== 'fp32' && selectedHasFp16Decoder && !webgpuAdapter.features.has('shader-f16')) {
         webgpuFailure = 'No shader-f16 support on this GPU/browser; running the FP16 decoder on CPU (WASM) instead of WebGPU.';
       }
     } catch (error) {
@@ -536,7 +553,7 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
     webgpuAdapter &&
     (
       decoderVariant === 'fp32' ||
-      !hasFp16Decoder ||
+      !selectedHasFp16Decoder ||
       webgpuAdapter.features.has('shader-f16')
     )
   );
@@ -565,11 +582,17 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
       'DAC decoder FP32',
     )
     : null;
-  const fp16DecoderBuffer = decoderVariant !== 'fp32' && hasFp16Decoder
+  const selectedFp16DecoderFile = decoderVariant === 'fp16-mixed-ort'
+    ? manifest.decoderFp16OrtFile
+    : manifest.decoderFp16File;
+  const selectedFp16DecoderHash = decoderVariant === 'fp16-mixed-ort'
+    ? manifest.decoderFp16OrtSha256
+    : manifest.decoderFp16Sha256;
+  const fp16DecoderBuffer = decoderVariant !== 'fp32' && selectedHasFp16Decoder
     ? await downloadModelAsset(
-      `${origin.href}${manifest.decoderFp16File}?sha256=${manifest.decoderFp16Sha256}`,
-      manifest.decoderFp16Sha256,
-      'DAC decoder FP16',
+      `${origin.href}${selectedFp16DecoderFile}?sha256=${selectedFp16DecoderHash}`,
+      selectedFp16DecoderHash,
+      decoderVariant === 'fp16-mixed-ort' ? 'DAC decoder FP16 ORT' : 'DAC decoder FP16',
     )
     : null;
   const loadFp32Decoder = async () => {

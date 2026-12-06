@@ -16,6 +16,8 @@
   "decoderSha256": "b04cc3a548cc61a1b934a5e8bba1c14369a7fb520368df05ca16c4f8e2444a6e",
   "decoderFp16File": "dac_16k_decoder_fp16.onnx",
   "decoderFp16Sha256": "b8c41ca5b3d89f2e19992dafb5bf4b8859e6652b05d52a0311502c7230a41ff5",
+  "decoderFp16OrtFile": "dac_16k_decoder_fp16.ort",
+  "decoderFp16OrtSha256": "04899debe9098255fa8406f581d239d5342f1d37242554afc74e24a0c6b1107b",
   "exportFrameCount": 32,
   "opset": 17
 }

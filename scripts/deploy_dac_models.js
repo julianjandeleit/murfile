@@ -83,16 +83,22 @@ function runExport() {
 
   const exporter = resolve(ROOT, 'scripts/export_dac_onnx.js');
 
+  const exportArgs = [
+    exporter,
+    '--weights', weights,
+    '--out', MODEL_DIR,
+    '--sample-rate', '16000',
+    '--python', python,
+    '--fp16',
+  ];
+  if (process.env.DAC_EXPORT_ORT_FP16 === '1') {
+    exportArgs.push('--ort-fp16');
+    console.log('Optional FP16 ORT-format experiment enabled.');
+  }
+
   const result = spawnSync(
     process.execPath,
-    [
-      exporter,
-      '--weights', weights,
-      '--out', MODEL_DIR,
-      '--sample-rate', '16000',
-      '--python', python,
-      '--fp16',
-    ],
+    exportArgs,
     {
       cwd: ROOT,
       stdio: 'inherit',
@@ -140,6 +146,24 @@ async function prepareModels() {
       hash: manifest.decoderFp16Sha256,
     },
   ];
+
+  if (process.env.DAC_EXPORT_ORT_FP16 === '1' &&
+      (manifest.decoderFp16OrtFile !== 'dac_16k_decoder_fp16.ort' ||
+       !/^[a-f0-9]{64}$/i.test(manifest.decoderFp16OrtSha256 || ''))) {
+    fail('ORT export was requested, but the FP16 ORT artifact is missing or has invalid manifest metadata.');
+  }
+
+  if (manifest.decoderFp16OrtFile !== undefined ||
+      manifest.decoderFp16OrtSha256 !== undefined) {
+    if (manifest.decoderFp16OrtFile !== 'dac_16k_decoder_fp16.ort' ||
+        !/^[a-f0-9]{64}$/i.test(manifest.decoderFp16OrtSha256 || '')) {
+      fail('Invalid FP16 ORT model metadata in manifest.');
+    }
+    files.push({
+      name: manifest.decoderFp16OrtFile,
+      hash: manifest.decoderFp16OrtSha256,
+    });
+  }
 
   for (const file of files) {
     if (

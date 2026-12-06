@@ -40,7 +40,8 @@
     "cli:soundbook": "node ./bin/soundbook.js",
     "encode:dac": "node bin/soundbook.js encode-dac",
     "export:dac-onnx": "node scripts/export_dac_onnx.js",
-    "deploy:dac-models": "node scripts/deploy_dac_models.js"
+    "deploy:dac-models": "node scripts/deploy_dac_models.js",
+    "update:dac-models": "bash scripts/update-dac-models.sh"
   },
   "dependencies": {
     "@noble/hashes": "2.4.0",

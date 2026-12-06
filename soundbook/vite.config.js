@@ -10,6 +10,9 @@ export default defineConfig({
   plugins: [basicSsl()],
   root: resolve(soundbookRoot, 'web'),
   base: '/',
+  worker: {
+    format: 'es',
+  },
   build: {
     outDir: resolve(projectRoot, 'dist/soundbook'),
     emptyOutDir: true,

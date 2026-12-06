@@ -1,4 +1,4 @@
-import * as ort from 'onnxruntime-web';
+let ort;
 import { resolveSbacDacProfile } from '../../../../src/sbac-format.js';
 
 let quantizerSession;
@@ -17,14 +17,23 @@ let webgpuBroken = false;
 const threadingAvailable = self.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
 const availableCores = self.navigator.hardwareConcurrency || 4;
 const wasmThreadCount = threadingAvailable ? Math.min(8, Math.max(2, availableCores - 2)) : 1;
-ort.env.wasm.numThreads = wasmThreadCount;
-ort.env.wasm.wasmPaths = new URL(
-  '/wasm/onnxruntime-web-1.31.1/',
-  self.location.origin,
-).href;
 let activeProfile = null;
 function wasmSessionOptions() {
   return { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
+}
+
+async function loadOrtRuntime(useWebGpu) {
+  // The default package entry uses JSEP even when only the WASM EP is requested.
+  // Use the WASM-only build on devices that cannot use WebGPU.
+  ort = useWebGpu
+    ? await import('onnxruntime-web/all')
+    : await import('onnxruntime-web/wasm');
+
+  ort.env.wasm.numThreads = wasmThreadCount;
+  ort.env.wasm.wasmPaths = new URL(
+    '/wasm/onnxruntime-web-1.31.1/',
+    self.location.origin,
+  ).href;
 }
 
 async function sha256Hex(buffer) {
@@ -496,6 +505,18 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
       webgpuAdapter = null;
     }
   }
+
+  // Use the JSEP-capable runtime only when this device and decoder choice
+  // can actually use WebGPU. Otherwise load the smaller WASM-only runtime.
+  const webGpuRuntimeAvailable = Boolean(
+    webgpuAdapter &&
+    (
+      decoderVariant === 'fp32' ||
+      !hasFp16Decoder ||
+      webgpuAdapter.features.has('shader-f16')
+    )
+  );
+  await loadOrtRuntime(webGpuRuntimeAvailable);
 
   const quantizerBytes = await downloadModelAsset(
     `${origin.href}${profile.quantizerFile}?sha256=${manifest.quantizerSha256}`,

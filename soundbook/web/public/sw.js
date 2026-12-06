@@ -1,4 +1,4 @@
-const CACHE_NAME = 'soundbook-shell-v5';
+const CACHE_NAME = 'soundbook-shell-v6';
 const SHELL_URLS = [
   '/',
   '/manifest.webmanifest',
@@ -69,7 +69,9 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
         try {
-          const freshRequest = new Request(event.request, { cache: 'reload' });
+          const freshUrl = new URL(event.request.url);
+          freshUrl.searchParams.set('sw-cache-version', CACHE_NAME);
+          const freshRequest = new Request(freshUrl, { cache: 'reload' });
           const response = await fetch(freshRequest);
           if (!response.ok || isHtmlWasmResponse(url, response)) {
             return response;

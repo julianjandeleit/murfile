@@ -95,6 +95,16 @@
             </label>
             <button id="dacPrepareButton" class="button button-secondary" type="button" disabled>Dac models unavailable</button>
             <p id="dacStatus" class="status-detail">DAC decoder models have not been prepared.</p>
+            <div id="dacProgressPanel" class="dac-progress-panel" hidden aria-live="polite">
+              <div class="dac-progress-meta">
+                <strong id="dacProgressLabel">Preparing DAC decoder</strong>
+                <span id="dacProgressElapsed">0s elapsed</span>
+              </div>
+              <div id="dacProgressTrack" class="dac-progress-track is-indeterminate" role="progressbar" aria-label="DAC preparation progress" aria-valuemin="0" aria-valuemax="100">
+                <span id="dacProgressFill"></span>
+              </div>
+              <p id="dacProgressHint" class="dac-progress-hint"></p>
+            </div>
           </section>
           <p class="local-note">Camera frames, scanned fragments, and reconstructed audio remain on this device.</p>
         </aside>

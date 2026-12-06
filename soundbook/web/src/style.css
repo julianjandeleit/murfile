@@ -40,6 +40,19 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; }
 .video-placeholder[hidden] { display: none; }
 .video-placeholder strong { color: #e4e8ed; }
 .video-placeholder span, .hint, .status-detail, .local-note { font-size: 11px; line-height: 1.5; color: var(--muted); }
+.dac-progress-panel { margin-top: 12px; padding: 12px; border: 1px solid #343d48; border-radius: 10px; background: #141920; }
+.dac-progress-panel[hidden] { display: none; }
+.dac-progress-meta { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.dac-progress-meta strong { color: #e4e8ed; font-size: 11px; }
+.dac-progress-meta span { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dac-progress-track { height: 8px; margin-top: 10px; overflow: hidden; border-radius: 999px; background: #303843; }
+.dac-progress-track > span { display: block; width: 0; height: 100%; border-radius: inherit; background: var(--accent); transition: width .2s ease; }
+.dac-progress-track.is-indeterminate > span { width: 35%; animation: dac-progress-motion 1.5s ease-in-out infinite; }
+.dac-progress-hint { margin-top: 8px; color: var(--muted); font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
+.dac-progress-panel.is-error .dac-progress-meta strong { color: var(--danger); }
+.dac-progress-panel.is-error .dac-progress-track > span { background: var(--danger); }
+.dac-progress-panel.is-complete .dac-progress-track > span { background: var(--accent); }
+@keyframes dac-progress-motion { from { transform: translateX(-110%); } to { transform: translateX(310%); } }
 .camera-controls { display: grid; grid-template-columns: minmax(140px, 1fr) auto auto; gap: 9px; align-items: end; margin-top: 13px; }
 label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 10px; }
 select { min-width: 0; color: #eef0f3; border: 1px solid #39414d; border-radius: 9px; background: #1a1f26; padding: 10px; }

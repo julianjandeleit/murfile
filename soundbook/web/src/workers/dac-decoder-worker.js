@@ -24,6 +24,10 @@ function wasmSessionOptions() {
   return { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
 }
 
+function postPrepareStage(label, detail = '') {
+  self.postMessage({ type: 'prepare-stage', label, detail });
+}
+
 async function loadOrtRuntime(useWebGpu) {
   ort = useWebGpu
     ? await import('onnxruntime-web/all')
@@ -60,6 +64,7 @@ async function sha256Hex(buffer) {
 
 async function downloadModelAsset(url, expectedHash, name) {
   const response = await fetch(url);
+  postPrepareStage(`Connecting to ${name}`, 'Requesting the model artifact from storage…');
   if (!response.ok) throw new Error(`Could not download ${name}: ${response.status}.`);
 
   const contentLengthHeader = response.headers.get('content-length');
@@ -209,6 +214,7 @@ async function createWasmDecoderSession(modelBuffer, profile, modelName) {
   let warmupOutput;
 
   try {
+    postPrepareStage(`Creating ${modelName} WASM session`, 'ONNX Runtime is loading and optimizing the model graph. This step can take time on mobile devices.');
     session = await withTimeout(
       ort.InferenceSession.create(modelBuffer, wasmSessionOptions()),
       120_000,
@@ -216,6 +222,7 @@ async function createWasmDecoderSession(modelBuffer, profile, modelName) {
       (lateSession) => lateSession.release(),
     );
 
+    postPrepareStage(`Warming up ${modelName} on WASM`, 'Running a test inference to initialize the decoder before playback…');
     warmupTensor = new ort.Tensor(
       'float32',
       new Float32Array(profile.latentChannels * profile.webgpuWindowFrames),
@@ -240,6 +247,7 @@ async function createWasmDecoderSession(modelBuffer, profile, modelName) {
 }
 
 async function createWebGpuDecoderSession(decoderBuffer, profile) {
+  postPrepareStage('Creating WebGPU decoder session', 'ONNX Runtime is compiling the decoder for the GPU. This step does not report percentage progress.');
   const session = await ort.InferenceSession.create(
     decoderBuffer,
     { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' },
@@ -251,6 +259,7 @@ async function createWebGpuDecoderSession(decoderBuffer, profile) {
   );
   let warmupOutput;
   try {
+    postPrepareStage('Warming up WebGPU decoder', 'Running a test inference on the GPU…');
     warmupOutput = await session.run({ z: warmupTensor });
     if (warmupOutput?.audio && typeof warmupOutput.audio.getData === 'function') {
       await warmupOutput.audio.getData();
@@ -409,36 +418,18 @@ async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, a
   });
   let session;
   if (fp16DecoderBuffer) {
-    let fp16Session;
-    let warmupTensor;
-    let warmupOutput;
     try {
-      self.postMessage({
-        type: 'decoder-initializing',
-        decoderModel: 'DAC FP16 mixed',
-        backend: 'WASM',
-      });
-      fp16Session = await ort.InferenceSession.create(
+      session = await createWasmDecoderSession(
         fp16DecoderBuffer,
-        wasmSessionOptions(),
+        profile,
+        'DAC FP16 mixed',
       );
-      warmupTensor = new ort.Tensor(
-        'float32',
-        new Float32Array(profile.latentChannels * profile.webgpuWindowFrames),
-        [1, profile.latentChannels, profile.webgpuWindowFrames],
-      );
-      warmupOutput = await fp16Session.run({ z: warmupTensor });
-      session = fp16Session;
       decoderBackend = 'wasm-fp16';
     } catch (error) {
-      try { await fp16Session?.release(); } catch {}
       console.warn(
         '[Soundbook] FP16 on WASM failed, using FP32 WASM:',
         error instanceof Error ? error.message : String(error),
       );
-    } finally {
-      try { warmupOutput?.audio?.dispose(); } catch {}
-      try { warmupTensor?.dispose(); } catch {}
     }
   }
 
@@ -481,6 +472,7 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
     throw new Error('DAC model assets must use a same-origin directory URL.');
   }
 
+  postPrepareStage('Checking DAC model manifest', 'Fetching and validating model metadata…');
   const manifestResponse = await fetch(`${origin.href}${profile.manifestFile}`);
   if (!manifestResponse.ok) throw new Error(`The DAC model manifest is not available: ${profile.manifestFile}.`);
   const manifest = await manifestResponse.json();
@@ -517,6 +509,7 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
     throw new Error('The FP16 mixed decoder is not listed in this DAC manifest.');
   }
 
+  postPrepareStage('Checking WebGPU support', 'Requesting a GPU adapter and checking the features required by this decoder…');
   let webgpuAdapter = null;
   let webgpuFailure = null;
   if (webgpuBroken) {
@@ -547,7 +540,17 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
       webgpuAdapter.features.has('shader-f16')
     )
   );
-  await loadOrtRuntime(webGpuRuntimeAvailable);
+  postPrepareStage(
+    'Loading ONNX Runtime',
+    webGpuRuntimeAvailable
+      ? 'Loading the WebGPU-enabled runtime module…'
+      : 'Loading the WASM runtime module…',
+  );
+  await withTimeout(
+    loadOrtRuntime(webGpuRuntimeAvailable),
+    45_000,
+    'ONNX Runtime module loading',
+  );
 
   const quantizerBytes = await downloadModelAsset(
     `${origin.href}${profile.quantizerFile}?sha256=${manifest.quantizerSha256}`,
@@ -598,6 +601,7 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
 
   // Keep the quantizer on WASM for mobile GPU compatibility.
   // The audio decoder continues to use WebGPU when available.
+  postPrepareStage('Creating DAC quantizer WASM session', 'Loading and optimizing the quantizer model for CPU execution…');
   quantizerSession = await withTimeout(
     ort.InferenceSession.create(quantizerBytes, {
       executionProviders: ['wasm'],

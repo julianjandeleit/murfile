@@ -37,6 +37,12 @@ const elements = {
   dacPrepareButton: $('dacPrepareButton'),
   dacDecoderModel: $('dacDecoderModel'),
   dacStatus: $('dacStatus'),
+  dacProgressPanel: $('dacProgressPanel'),
+  dacProgressLabel: $('dacProgressLabel'),
+  dacProgressElapsed: $('dacProgressElapsed'),
+  dacProgressTrack: $('dacProgressTrack'),
+  dacProgressFill: $('dacProgressFill'),
+  dacProgressHint: $('dacProgressHint'),
   sbacFileInput: $('sbacFileInput'),
   sbacStatus: $('sbacStatus'),
   uploadedPlaybackButton: $('uploadedPlaybackButton'),
@@ -162,6 +168,71 @@ const DAC_CONTEXT_FRAMES = 20;
 const DAC_SAMPLE_RATE = 44_100;
 const DAC_CODEBOOK_COUNT = 9;
 const DAC_SAMPLES_PER_FRAME = 512;
+
+let dacPreparationStartedAt = 0;
+let dacPreparationTimer = 0;
+
+function updateDacPreparationElapsed() {
+  if (!dacPreparationStartedAt) return;
+  const elapsedSeconds = Math.floor((performance.now() - dacPreparationStartedAt) / 1000);
+  elements.dacProgressElapsed.textContent = `${elapsedSeconds}s elapsed`;
+}
+
+function setDacPreparationProgress(label, detail = '', percent = null) {
+  if (!dacPreparationStartedAt) {
+    dacPreparationStartedAt = performance.now();
+    dacPreparationTimer = window.setInterval(updateDacPreparationElapsed, 1000);
+  }
+
+  elements.dacProgressPanel.hidden = false;
+  elements.dacProgressPanel.classList.remove('is-error', 'is-complete');
+  elements.dacProgressLabel.textContent = label;
+  elements.dacProgressHint.textContent = detail;
+
+  if (Number.isFinite(percent)) {
+    const value = Math.max(0, Math.min(100, percent));
+    elements.dacProgressTrack.classList.remove('is-indeterminate');
+    elements.dacProgressTrack.setAttribute('aria-valuenow', String(value));
+    elements.dacProgressFill.style.width = `${value}%`;
+  } else {
+    elements.dacProgressTrack.classList.add('is-indeterminate');
+    elements.dacProgressTrack.removeAttribute('aria-valuenow');
+    elements.dacProgressFill.style.width = '';
+  }
+
+  updateDacPreparationElapsed();
+}
+
+function startDacPreparationProgress(label, detail) {
+  window.clearInterval(dacPreparationTimer);
+  dacPreparationStartedAt = performance.now();
+  dacPreparationTimer = window.setInterval(updateDacPreparationElapsed, 1000);
+  setDacPreparationProgress(label, detail);
+}
+
+function finishDacPreparationProgress(label, detail, failed = false) {
+  const elapsedSeconds = dacPreparationStartedAt
+    ? Math.floor((performance.now() - dacPreparationStartedAt) / 1000)
+    : 0;
+  window.clearInterval(dacPreparationTimer);
+  dacPreparationTimer = 0;
+  dacPreparationStartedAt = 0;
+
+  elements.dacProgressPanel.hidden = false;
+  elements.dacProgressPanel.classList.toggle('is-error', failed);
+  elements.dacProgressPanel.classList.toggle('is-complete', !failed);
+  elements.dacProgressLabel.textContent = label;
+  elements.dacProgressElapsed.textContent = `${elapsedSeconds}s total`;
+  elements.dacProgressHint.textContent = detail;
+  elements.dacProgressTrack.classList.remove('is-indeterminate');
+  if (failed) {
+    elements.dacProgressTrack.removeAttribute('aria-valuenow');
+    elements.dacProgressFill.style.width = '0%';
+  } else {
+    elements.dacProgressTrack.setAttribute('aria-valuenow', '100');
+    elements.dacProgressFill.style.width = '100%';
+  }
+}
 
 function activeDacSource() {
   if (uploadedDac) {
@@ -678,6 +749,10 @@ dacWorker.addEventListener('message', (event) => {
     const decoderWarning = event.data.decoderBackend === 'wasm' || event.data.decoderBackend === 'wasm-fp16'
       ? ` GPU unavailable: ${event.data.fallbackReason ?? 'decoder unavailable'}.${wasmThreadWarning}`
       : (event.data.fallbackReason ? ` ${event.data.fallbackReason}` : '');
+    finishDacPreparationProgress(
+      'DAC decoder ready',
+      `${quantizerLabel} + ${decoderLabel}. Model sessions were created and warmed up successfully.`,
+    );
     elements.dacStatus.textContent =
       `Pinned DAC ${event.data.manifest.release} ${event.data.manifest.modelType} ready: ${quantizerLabel} + ${decoderLabel}.` +
       (event.data.quantizerFallbackReason
@@ -687,17 +762,38 @@ dacWorker.addEventListener('message', (event) => {
     updateUploadedDacUi();
     updatePlaybackUi(decoder.status);
     if (playbackRequested) void continueDacPlayback();
+  } else if (event.data?.type === 'prepare-stage') {
+    setDacPreparationProgress(
+      event.data.label,
+      event.data.detail || 'This operation does not expose percentage progress. Elapsed time is shown above.',
+    );
+    elements.dacStatus.textContent = `${event.data.label}. ${event.data.detail || ''}`;
   } else if (event.data?.type === 'model-progress') {
     const loadedMiB = (event.data.loaded / 1_048_576).toFixed(1);
+    const progressPercent = event.data.total > 0
+      ? Math.floor(event.data.loaded * 100 / event.data.total)
+      : null;
     const progress = event.data.total > 0
-      ? `${Math.floor(event.data.loaded * 100 / event.data.total)}% (${loadedMiB} / ${(event.data.total / 1_048_576).toFixed(1)} MiB)`
+      ? `${progressPercent}% (${loadedMiB} / ${(event.data.total / 1_048_576).toFixed(1)} MiB)`
       : `${loadedMiB} MiB`;
-    elements.dacStatus.textContent =
-      `Downloading ${event.data.name}: ${progress}.`;
+    setDacPreparationProgress(
+      `Downloading ${event.data.name}`,
+      progress,
+      progressPercent,
+    );
+    elements.dacStatus.textContent = `Downloading ${event.data.name}: ${progress}.`;
   } else if (event.data?.type === 'decoder-initializing') {
-    elements.dacStatus.textContent =
-      `Initializing ${event.data.decoderModel} decoder on ${event.data.backend}...`;
+    const label = `Initializing ${event.data.decoderModel} decoder on ${event.data.backend}`;
+    setDacPreparationProgress(
+      label,
+      'Creating the ONNX Runtime session and preparing its execution graph. This step has no percentage indicator.',
+    );
+    elements.dacStatus.textContent = `${label}...`;
   } else if (event.data?.type === 'decoder-fallback') {
+    setDacPreparationProgress(
+      'WebGPU unavailable — switching to WASM',
+      event.data.reason || 'The decoder is being moved to the CPU backend.',
+    );
     const threads = event.data.wasmThreads ?? 1;
     const threadWarning = threads < 2
       ? ' Multi-threading is unavailable because cross-origin isolation or SharedArrayBuffer is missing.'
@@ -706,6 +802,7 @@ dacWorker.addEventListener('message', (event) => {
       `GPU decoder unavailable. Using ${event.data.decoderModel ?? 'DAC FP32'} via ${threads}-thread WASM. Reason: ${event.data.reason}${threadWarning}`;
   } else if (event.data?.type === 'prepare-error') {
     dacPreparing = false;
+    finishDacPreparationProgress('DAC preparation failed', event.data.message, true);
     dacPrepared = false;
     dacPreparedProfileId = null;
     dacPreparedDecoderVariant = null;
@@ -811,6 +908,7 @@ dacWorker.addEventListener('message', (event) => {
 
 function handleDacWorkerFailure(message) {
   dacPreparing = false;
+  finishDacPreparationProgress('DAC worker failed', message, true);
   dacPrepared = false;
   dacPreparedProfileId = null;
   dacPreparedDecoderVariant = null;
@@ -1001,6 +1099,10 @@ elements.dacPrepareButton.addEventListener('click', () => {
    elements.dacPrepareButton.disabled = true;
    elements.dacPrepareButton.textContent = 'Preparing DAC models';
    dacPreparing = true;
+   startDacPreparationProgress(
+     'Preparing DAC models',
+     'Checking browser storage and locating the required model artifacts…',
+   );
    elements.dacDecoderModel.disabled = true;
    const storage = navigator.storage;
    let storageNote = '';
@@ -1021,6 +1123,10 @@ elements.dacPrepareButton.addEventListener('click', () => {
    dacPreparedDecoderVariant = null;
    elements.dacStatus.textContent =
      `Downloading and validating pinned ${profile.modelType} DAC ONNX artifacts…${storageNote}`;
+   setDacPreparationProgress(
+     'Starting DAC preparation',
+     'The decoder worker is loading and validating the model artifacts…',
+   );
    dacWorker.postMessage({
      type: 'prepare',
      baseUrl: '/models/',
@@ -1032,6 +1138,7 @@ elements.dacPrepareButton.addEventListener('click', () => {
    elements.dacPrepareButton.disabled = false;
    elements.dacPrepareButton.textContent = 'Retry DAC preparation';
    elements.dacStatus.textContent = `Could not prepare DAC storage: ${error.message}`;
+   finishDacPreparationProgress('Could not prepare DAC storage', error.message, true);
    elements.dacDecoderModel.disabled = false;
  });
 });

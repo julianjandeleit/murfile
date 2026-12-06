@@ -8,6 +8,7 @@ const MODEL_PREFIX = "/models/";
 const CACHE_TTL = 31_536_000;
 const MODEL_BROWSER_CACHE_TTL = 300;
 const MODEL_CACHE_TAG = "soundbook-dac-models";
+const WASM_CACHE_TAG = "soundbook-ort-wasm";
 const CACHE_PURGE_PATH = "/_internal/purge-model-cache";
 
 const WASM_FILES = new Set([
@@ -71,6 +72,7 @@ async function serveWasm(request, filename) {
       : "text/javascript; charset=utf-8",
   );
   headers.set("Cache-Control", "public, max-age=31536000, immutable");
+  headers.set("Cache-Tag", WASM_CACHE_TAG);
   headers.set("Cross-Origin-Resource-Policy", "same-origin");
   headers.set("Cross-Origin-Embedder-Policy", "require-corp");
   headers.set("Cross-Origin-Opener-Policy", "same-origin");
@@ -185,14 +187,21 @@ async function handleModelCachePurge(request, env, ctx) {
   }
 
   try {
-    await ctx.cache.purge({ tags: [MODEL_CACHE_TAG] });
+    await ctx.cache.purge({
+      tags: [MODEL_CACHE_TAG, WASM_CACHE_TAG],
+      pathPrefixes: [WASM_PREFIX],
+    });
   } catch (error) {
     console.error("Model cache purge failed:", error);
     return new Response("Cache purge failed.", { status: 500 });
   }
 
   return new Response(
-    JSON.stringify({ ok: true, purged: MODEL_CACHE_TAG }),
+    JSON.stringify({
+      ok: true,
+      purged: [MODEL_CACHE_TAG, WASM_CACHE_TAG],
+      pathPrefixes: [WASM_PREFIX],
+    }),
     {
       headers: {
         "Content-Type": "application/json",

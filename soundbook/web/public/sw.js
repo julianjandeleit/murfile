@@ -1,4 +1,4 @@
-const CACHE_NAME = 'soundbook-shell-v3';
+const CACHE_NAME = 'soundbook-shell-v4';
 const SHELL_URLS = [
   '/',
   '/manifest.webmanifest',
@@ -7,7 +7,8 @@ const SHELL_URLS = [
 
 function isHtmlWasmResponse(url, response) {
   const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
-  return url.pathname.endsWith('.wasm') && contentType === 'text/html';
+  const isRuntimeAsset = url.pathname.endsWith('.wasm') || url.pathname.endsWith('.mjs');
+  return isRuntimeAsset && contentType === 'text/html';
 }
 
 self.addEventListener('install', (event) => {
@@ -60,6 +61,29 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+
+  // Revalidate runtime assets against the Worker so stale CSP or loader
+  // responses cannot persist in the service-worker cache. Retain a fresh
+  // copy for offline use and fall back to it only when the network fails.
+  if (url.pathname.startsWith('/wasm/')) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        try {
+          const freshRequest = new Request(event.request, { cache: 'reload' });
+          const response = await fetch(freshRequest);
+          if (!response.ok || isHtmlWasmResponse(url, response)) {
+            return response;
+          }
+          await cache.put(event.request, response.clone());
+          return response;
+        } catch {
+          const cached = await cache.match(event.request);
+          return cached || Response.error();
+        }
+      }),
+    );
+    return;
+  }
 
   event.respondWith(
     caches.open(CACHE_NAME).then((cache) => cache.match(event.request)).then((cached) => {

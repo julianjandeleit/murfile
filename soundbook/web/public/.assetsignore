@@ -1,0 +1,2 @@
+# Not uploaded as static assets: /wasm/* is served by soundbook/worker.js (files over 25 MiB).
+wasm/

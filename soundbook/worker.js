@@ -54,7 +54,16 @@ async function serveWasm(request, filename) {
     });
   }
 
-  const headers = new Headers(upstream.headers);
+  // Build the headers explicitly instead of cloning GitHub's: raw.githubusercontent.com sends a
+  // restrictive Content-Security-Policy that a worker script would inherit. This route also runs
+  // before static-asset routing, so _headers does not apply: set the cross-origin isolation
+  // headers that worker scripts need here. Content-Length is omitted on purpose, because the
+  // upstream body may be transparently decompressed.
+  const headers = new Headers();
+  for (const name of ["ETag", "Last-Modified"]) {
+    const value = upstream.headers.get(name);
+    if (value) headers.set(name, value);
+  }
   headers.set(
     "Content-Type",
     filename.endsWith(".wasm")
@@ -63,6 +72,8 @@ async function serveWasm(request, filename) {
   );
   headers.set("Cache-Control", "public, max-age=31536000, immutable");
   headers.set("Cross-Origin-Resource-Policy", "same-origin");
+  headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+  headers.set("Cross-Origin-Opener-Policy", "same-origin");
 
   return new Response(
     request.method === "HEAD" ? null : upstream.body,

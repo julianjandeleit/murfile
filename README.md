@@ -186,3 +186,21 @@ npx --yes --package=node@22.12.0 --call 'npm run build:site'
 ```
 
 Tests cover PCT1 framing and checksums, RaptorQ reconstruction and page loss, CLI roundtrips, Soundbook byte integrity, and QR/grid rendering. Physical print and camera validation is still required for deployment.
+
+
+## Deploy DAC models to Nextcloud
+
+Requirements:
+- `weights_16khz.pth` in the repository root.
+- The `soundbook-dac` Python environment.
+- A Nextcloud folder share with **Allow upload and editing** enabled.
+
+Activate the Python environment and deploy:
+
+`conda activate soundbook-dac`
+
+`npm run deploy:dac-models -- "https://cloud.example/s/SHARE_TOKEN"`
+
+The script exports the 16 kHz models, including the FP16 decoder, verifies their SHA-256 checksums, uploads the models, and publishes the manifest last.
+
+For a password-protected share, set `NEXTCLOUD_SHARE_PASSWORD` before deployment. Never commit a write-enabled share token or password.

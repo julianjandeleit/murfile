@@ -1,5 +1,10 @@
-let ort;
 import { resolveSbacDacProfile } from '../../../../src/sbac-format.js';
+import wasmSimdThreadedUrl from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url';
+import wasmSimdThreadedMjsUrl from 'onnxruntime-web/ort-wasm-simd-threaded.mjs?url';
+import wasmJsepUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm?url';
+import wasmJsepMjsUrl from 'onnxruntime-web/ort-wasm-simd-threaded.jsep.mjs?url';
+
+let ort;
 
 let quantizerSession;
 let decoderSession;
@@ -17,23 +22,21 @@ let webgpuBroken = false;
 const threadingAvailable = self.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
 const availableCores = self.navigator.hardwareConcurrency || 4;
 const wasmThreadCount = threadingAvailable ? Math.min(8, Math.max(2, availableCores - 2)) : 1;
+
 let activeProfile = null;
 function wasmSessionOptions() {
   return { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
 }
 
 async function loadOrtRuntime(useWebGpu) {
-  // The default package entry uses JSEP even when only the WASM EP is requested.
-  // Use the WASM-only build on devices that cannot use WebGPU.
   ort = useWebGpu
     ? await import('onnxruntime-web/all')
     : await import('onnxruntime-web/wasm');
 
   ort.env.wasm.numThreads = wasmThreadCount;
-  ort.env.wasm.wasmPaths = new URL(
-    '/wasm/onnxruntime-web-1.31.1/',
-    self.location.origin,
-  ).href;
+  ort.env.wasm.wasmPaths = useWebGpu
+    ? { mjs: wasmJsepMjsUrl, wasm: wasmJsepUrl }
+    : { mjs: wasmSimdThreadedMjsUrl, wasm: wasmSimdThreadedUrl };
 }
 
 async function sha256Hex(buffer) {
@@ -394,18 +397,36 @@ async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, a
   });
   let session;
   if (fp16DecoderBuffer) {
+    let fp16Session;
+    let warmupTensor;
+    let warmupOutput;
     try {
-      session = await createWasmDecoderSession(
+      self.postMessage({
+        type: 'decoder-initializing',
+        decoderModel: 'DAC FP16 mixed',
+        backend: 'WASM',
+      });
+      fp16Session = await ort.InferenceSession.create(
         fp16DecoderBuffer,
-        profile,
-        'DAC FP16 mixed',
+        wasmSessionOptions(),
       );
+      warmupTensor = new ort.Tensor(
+        'float32',
+        new Float32Array(profile.latentChannels * profile.webgpuWindowFrames),
+        [1, profile.latentChannels, profile.webgpuWindowFrames],
+      );
+      warmupOutput = await fp16Session.run({ z: warmupTensor });
+      session = fp16Session;
       decoderBackend = 'wasm-fp16';
     } catch (error) {
+      try { await fp16Session?.release(); } catch {}
       console.warn(
         '[Soundbook] FP16 on WASM failed, using FP32 WASM:',
         error instanceof Error ? error.message : String(error),
       );
+    } finally {
+      try { warmupOutput?.audio?.dispose(); } catch {}
+      try { warmupTensor?.dispose(); } catch {}
     }
   }
 
@@ -506,8 +527,6 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
     }
   }
 
-  // Use the JSEP-capable runtime only when this device and decoder choice
-  // can actually use WebGPU. Otherwise load the smaller WASM-only runtime.
   const webGpuRuntimeAvailable = Boolean(
     webgpuAdapter &&
     (

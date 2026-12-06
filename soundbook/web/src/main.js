@@ -196,11 +196,21 @@ const DAC_SAMPLES_PER_FRAME = 512;
 
 let dacPreparationStartedAt = 0;
 let dacPreparationTimer = 0;
+let gpuHeartbeat = { at: 0, elapsedMs: 0, maxStallMs: 0 };
 
 function updateDacPreparationElapsed() {
   if (!dacPreparationStartedAt) return;
   const elapsedSeconds = Math.floor((performance.now() - dacPreparationStartedAt) / 1000);
   elements.dacProgressElapsed.textContent = `${elapsedSeconds}s elapsed`;
+  if (gpuHeartbeat.at) {
+    const silentSeconds = Math.floor((performance.now() - gpuHeartbeat.at) / 1000);
+    if (silentSeconds >= 3) {
+      elements.dacProgressHint.textContent =
+        `GPU decoder: no signal from the worker for ${silentSeconds} s. It is busy with synchronous work ` +
+        '(likely graph optimization or weight upload), not waiting on the GPU. ' +
+        'No percentage is available from ONNX Runtime for this step.';
+    }
+  }
 }
 
 function setDacPreparationProgress(label, detail = '', percent = null) {
@@ -815,6 +825,20 @@ dacWorker.addEventListener('message', (event) => {
       progressPercent,
     );
     elements.dacStatus.textContent = `Downloading ${event.data.name}: ${progress}.`;
+  } else if (event.data?.type === 'gpu-heartbeat') {
+    if (event.data.stopped) {
+      gpuHeartbeat = { at: 0, elapsedMs: 0, maxStallMs: 0 };
+    } else {
+      gpuHeartbeat = {
+        at: performance.now(),
+        elapsedMs: event.data.elapsedMs,
+        maxStallMs: event.data.maxStallMs,
+      };
+      elements.dacProgressHint.textContent =
+        `GPU decoder: worker responsive (${Math.round(event.data.elapsedMs / 1000)} s in this step). ` +
+        `Longest worker stall so far: ${(event.data.maxStallMs / 1000).toFixed(1)} s. ` +
+        'No percentage is available from ONNX Runtime for this step.';
+    }
   } else if (event.data?.type === 'decoder-initializing') {
     const label = `Initializing ${event.data.decoderModel} decoder on ${event.data.backend}`;
     setDacPreparationProgress(
@@ -1167,6 +1191,7 @@ elements.dacPrepareButton.addEventListener('click', () => {
      baseUrl: '/models/',
      profileId: profile.id,
      decoderVariant: elements.dacDecoderModel.value,
+     gpuGraphOptimization: new URLSearchParams(location.search).get('gpuopt') || 'all',
    });
  })().catch((error) => {
    dacPreparing = false;

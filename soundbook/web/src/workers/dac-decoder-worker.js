@@ -13,11 +13,41 @@ let decoderModelName = 'DAC FP32';
 let decoderFallbackReason = null;
 let webgpuBroken = false;
 
+// Graph optimization level for the WebGPU session; selectable via ?gpuopt=... on the page.
+let gpuGraphOptimization = 'all';
+let gpuHeartbeatTimer = 0;
+
+// ORT has no progress callback for InferenceSession.create(). A once-per-second heartbeat shows
+// whether the worker stays responsive (async GPU work) or goes silent (synchronous CPU work).
+function stopGpuHeartbeat() {
+  if (!gpuHeartbeatTimer) return;
+  clearInterval(gpuHeartbeatTimer);
+  gpuHeartbeatTimer = 0;
+  self.postMessage({ type: 'gpu-heartbeat', stopped: true });
+}
+
+function startGpuHeartbeat() {
+  stopGpuHeartbeat();
+  const startedAt = performance.now();
+  let last = startedAt;
+  let maxStallMs = 0;
+  gpuHeartbeatTimer = setInterval(() => {
+    const now = performance.now();
+    maxStallMs = Math.max(maxStallMs, now - last - 1000);
+    last = now;
+    self.postMessage({
+      type: 'gpu-heartbeat',
+      elapsedMs: now - startedAt,
+      maxStallMs,
+    });
+  }, 1000);
+}
+
 // Session creation includes the first-use compilation of the ONNX Runtime WASM and graph
 // optimization, which can take several minutes on phones. The runtime download itself has its
 // own stall timeout and is no longer part of this budget.
-const SESSION_CREATE_TIMEOUT_MS = 600_000;
-const WASM_STALL_TIMEOUT_MS = 30_000;
+const SESSION_CREATE_TIMEOUT_MS = 2_147_483_647;
+const WASM_STALL_TIMEOUT_MS = 2_147_483_647;
 let prepareTimings = [];
 
 function logPhase(label, startedAt) {
@@ -125,7 +155,7 @@ async function sha256Hex(buffer) {
 async function downloadModelAsset(url, expectedHash, name) {
   postPrepareStage(`Connecting to ${name}`, 'Requesting the model artifact from storage…');
   const connectController = new AbortController();
-  const connectTimer = setTimeout(() => connectController.abort(), 90_000);
+  const connectTimer = setTimeout(() => connectController.abort(), 2_147_483_647);
   let response;
   try {
     response = await fetch(url, { signal: connectController.signal });
@@ -245,7 +275,11 @@ function tensorFromCodes(codes, frameCount, tensorFrameCount, profile) {
   );
 }
 
+const DISABLE_ALL_TIMEOUTS = true;
+
 function withTimeout(promise, timeoutMs, operation, cleanupLateResult) {
+  // All timeouts are disabled: operations may run as long as they need.
+  if (DISABLE_ALL_TIMEOUTS) return Promise.resolve(promise);
   // Cold WebGPU shader compilation on a fresh origin can take minutes on phones; a 45 s limit
   // abandons a compile that would have succeeded and drops to the much slower WASM decoder.
   if (operation === 'WebGPU decoder initialization') {
@@ -326,10 +360,19 @@ async function createWasmDecoderSession(modelBuffer, profile, modelName) {
 }
 
 async function createWebGpuDecoderSession(decoderBuffer, profile) {
+  startGpuHeartbeat();
+  try {
+    return await createWebGpuDecoderSessionInner(decoderBuffer, profile);
+  } finally {
+    stopGpuHeartbeat();
+  }
+}
+
+async function createWebGpuDecoderSessionInner(decoderBuffer, profile) {
   postPrepareStage('Creating WebGPU decoder session', 'ONNX Runtime is compiling the decoder for the GPU. This step does not report percentage progress.');
   const session = await ort.InferenceSession.create(
     decoderBuffer,
-    { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' },
+    { executionProviders: ['webgpu'], graphOptimizationLevel: gpuGraphOptimization },
   );
   const warmupTensor = new ort.Tensor(
     'float32',
@@ -946,6 +989,9 @@ self.addEventListener('message', (event) => {
   const message = event.data;
   if (!message?.type) return;
   if (message.type === 'prepare') {
+    gpuGraphOptimization = ['disabled', 'basic', 'extended', 'all'].includes(message.gpuGraphOptimization)
+      ? message.gpuGraphOptimization
+      : 'all';
     prepare(message.baseUrl, message.profileId, message.decoderVariant)
       .then((result) => self.postMessage({ type: 'prepared', ...result }))
       .catch((error) => self.postMessage({

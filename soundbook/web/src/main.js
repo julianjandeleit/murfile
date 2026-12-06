@@ -142,6 +142,7 @@ function continueDacPlayback() {
 
 startComputePressureObserver();
 let dacPrepared = false;
+let dacPreparing = false;
 let dacPreparedProfileId = null;
 let dacPreparedDecoderVariant = null;
 let uploadedDac;
@@ -354,10 +355,12 @@ function renderStatus() {
   const isDacBook = isSbacStatus(status);
   elements.dacPrepareButton.hidden = !isDacBook && !uploadedDac;
   if (isDacBook || uploadedDac) {
-    elements.dacPrepareButton.disabled = dacPrepared;
+    elements.dacPrepareButton.disabled = dacPrepared || dacPreparing;
     elements.dacPrepareButton.textContent = dacPrepared
       ? 'DAC models ready'
-      : 'Prepare DAC decoder';
+      : dacPreparing
+        ? 'Preparing DAC models'
+        : 'Prepare DAC decoder';
   }
   updateUploadedDacUi();
   updatePlaybackUi(status);
@@ -658,6 +661,7 @@ async function pumpDacPlayback() {
 
 dacWorker.addEventListener('message', (event) => {
   if (event.data?.type === 'prepared') {
+    dacPreparing = false;
     dacPrepared = true;
     dacPreparedProfileId = event.data.profileId;
     dacPreparedDecoderVariant = event.data.decoderVariant ?? 'auto';
@@ -701,10 +705,16 @@ dacWorker.addEventListener('message', (event) => {
     elements.dacStatus.textContent =
       `GPU decoder unavailable. Using ${event.data.decoderModel ?? 'DAC FP32'} via ${threads}-thread WASM. Reason: ${event.data.reason}${threadWarning}`;
   } else if (event.data?.type === 'prepare-error') {
+    dacPreparing = false;
+    dacPrepared = false;
+    dacPreparedProfileId = null;
+    dacPreparedDecoderVariant = null;
     elements.dacPrepareButton.disabled = false;
     elements.dacPrepareButton.textContent = 'Retry DAC preparation';
     elements.dacDecoderModel.disabled = false;
     elements.dacStatus.textContent = `DAC preparation failed: ${event.data.message}`;
+    updateUploadedDacUi();
+    updatePlaybackUi(decoder.status);
   } else if (event.data?.type === 'decode-error') {
     pendingDacDecodes.delete(event.data.requestId);
     dacDecodeInProgress = false;
@@ -799,8 +809,25 @@ dacWorker.addEventListener('message', (event) => {
   }
 });
 
+function handleDacWorkerFailure(message) {
+  dacPreparing = false;
+  dacPrepared = false;
+  dacPreparedProfileId = null;
+  dacPreparedDecoderVariant = null;
+  elements.dacPrepareButton.disabled = false;
+  elements.dacPrepareButton.textContent = 'Retry DAC preparation';
+  elements.dacDecoderModel.disabled = false;
+  elements.dacStatus.textContent = `DAC decoder worker failed: ${message}`;
+  updateUploadedDacUi();
+  updatePlaybackUi(decoder.status);
+}
+
 dacWorker.addEventListener('error', (event) => {
-  elements.dacStatus.textContent = `DAC decoder worker failed: ${event.message}`;
+  handleDacWorkerFailure(event.message || 'Unknown worker error.');
+});
+
+dacWorker.addEventListener('messageerror', () => {
+  handleDacWorkerFailure('Could not deserialize a worker message.');
 });
 
 async function toggleDacPlayback(expectedDirect) {
@@ -973,6 +1000,7 @@ elements.dacPrepareButton.addEventListener('click', () => {
  void (async () => {
    elements.dacPrepareButton.disabled = true;
    elements.dacPrepareButton.textContent = 'Preparing DAC models';
+   dacPreparing = true;
    elements.dacDecoderModel.disabled = true;
    const storage = navigator.storage;
    let storageNote = '';
@@ -1000,6 +1028,7 @@ elements.dacPrepareButton.addEventListener('click', () => {
      decoderVariant: elements.dacDecoderModel.value,
    });
  })().catch((error) => {
+   dacPreparing = false;
    elements.dacPrepareButton.disabled = false;
    elements.dacPrepareButton.textContent = 'Retry DAC preparation';
    elements.dacStatus.textContent = `Could not prepare DAC storage: ${error.message}`;

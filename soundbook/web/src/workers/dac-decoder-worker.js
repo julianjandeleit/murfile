@@ -173,6 +173,48 @@ function withTimeout(promise, timeoutMs, operation, cleanupLateResult) {
   });
 }
 
+async function createWasmDecoderSession(modelBuffer, profile, modelName) {
+  self.postMessage({
+    type: 'decoder-initializing',
+    decoderModel: modelName,
+    backend: 'WASM',
+  });
+
+  let session;
+  let warmupTensor;
+  let warmupOutput;
+
+  try {
+    session = await withTimeout(
+      ort.InferenceSession.create(modelBuffer, wasmSessionOptions()),
+      120_000,
+      `${modelName} WASM session creation`,
+      (lateSession) => lateSession.release(),
+    );
+
+    warmupTensor = new ort.Tensor(
+      'float32',
+      new Float32Array(profile.latentChannels * profile.webgpuWindowFrames),
+      [1, profile.latentChannels, profile.webgpuWindowFrames],
+    );
+
+    warmupOutput = await withTimeout(
+      session.run({ z: warmupTensor }),
+      120_000,
+      `${modelName} WASM warmup`,
+      (lateOutput) => lateOutput?.audio?.dispose(),
+    );
+
+    return session;
+  } catch (error) {
+    try { await session?.release(); } catch {}
+    throw error;
+  } finally {
+    try { warmupOutput?.audio?.dispose(); } catch {}
+    try { warmupTensor?.dispose(); } catch {}
+  }
+}
+
 async function createWebGpuDecoderSession(decoderBuffer, profile) {
   const session = await ort.InferenceSession.create(
     decoderBuffer,
@@ -243,7 +285,7 @@ async function _removedProbeWebGpuMemory(adapter, modelBuffer) {
   }
 }
 
-async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, adapter, initialWebGpuFailure, decoderVariant = 'auto') {
+async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, adapter, initialWebGpuFailure, decoderVariant = 'auto', loadFp32Decoder = null) {
   if (decoderVariant !== 'auto') {
     const useFp16 = decoderVariant === 'fp16-mixed';
     const modelBuffer = useFp16 ? fp16DecoderBuffer : decoderBuffer;
@@ -290,31 +332,14 @@ async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, a
     });
 
     let session;
-    if (useFp16) {
-      let fp16Session;
-      try {
-        fp16Session = await ort.InferenceSession.create(modelBuffer, wasmSessionOptions());
-        const warmupTensor = new ort.Tensor(
-          'float32',
-          new Float32Array(profile.latentChannels * profile.webgpuWindowFrames),
-          [1, profile.latentChannels, profile.webgpuWindowFrames],
-        );
-        let warmupOutput;
-        try {
-          warmupOutput = await fp16Session.run({ z: warmupTensor });
-        } finally {
-          try { warmupOutput?.audio?.dispose(); } catch {}
-          try { warmupTensor.dispose(); } catch {}
-        }
-        session = fp16Session;
-        decoderBackend = 'wasm-fp16';
-      } catch (error) {
-        try { await fp16Session?.release(); } catch {}
+    try {
+      session = await createWasmDecoderSession(modelBuffer, profile, modelName);
+      decoderBackend = useFp16 ? 'wasm-fp16' : 'wasm';
+    } catch (error) {
+      if (useFp16) {
         throw new Error(`The selected FP16 mixed decoder failed on WASM; no FP32 fallback was downloaded: ${error instanceof Error ? error.message : String(error)}`);
       }
-    } else {
-      session = await ort.InferenceSession.create(modelBuffer, wasmSessionOptions());
-      decoderBackend = 'wasm';
+      throw error;
     }
 
     decoderFallbackReason = webgpuFailure;
@@ -360,31 +385,32 @@ async function createDecoderSession(fp16DecoderBuffer, decoderBuffer, profile, a
   });
   let session;
   if (fp16DecoderBuffer) {
-    let fp16Session;
     try {
-      fp16Session = await ort.InferenceSession.create(
+      session = await createWasmDecoderSession(
         fp16DecoderBuffer,
-        wasmSessionOptions(),
+        profile,
+        'DAC FP16 mixed',
       );
-      const warmupTensor = new ort.Tensor(
-        'float32',
-        new Float32Array(profile.latentChannels * profile.webgpuWindowFrames),
-        [1, profile.latentChannels, profile.webgpuWindowFrames],
-      );
-      const warmupOutput = await fp16Session.run({ z: warmupTensor });
-      try { warmupOutput?.audio?.dispose(); } catch {}
-      try { warmupTensor.dispose(); } catch {}
-      session = fp16Session;
       decoderBackend = 'wasm-fp16';
     } catch (error) {
-      try { await fp16Session?.release(); } catch {}
-      console.warn('[Soundbook] FP16 on WASM failed, using FP32 WASM:', error instanceof Error ? error.message : String(error));
+      console.warn(
+        '[Soundbook] FP16 on WASM failed, using FP32 WASM:',
+        error instanceof Error ? error.message : String(error),
+      );
     }
   }
+
   if (!session) {
-    session = await ort.InferenceSession.create(
+    if (!decoderBuffer && loadFp32Decoder) {
+      decoderBuffer = await loadFp32Decoder();
+    }
+    if (!decoderBuffer) {
+      throw new Error('The DAC FP32 fallback decoder is unavailable.');
+    }
+    session = await createWasmDecoderSession(
       decoderBuffer,
-      wasmSessionOptions(),
+      profile,
+      'DAC FP32',
     );
     decoderBackend = 'wasm';
   }
@@ -476,7 +502,8 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
     manifest.quantizerSha256,
     'DAC quantizer',
   );
-  const decoderBuffer = decoderVariant !== 'fp16-mixed'
+  let decoderBuffer = decoderVariant === 'fp32' ||
+    (decoderVariant === 'auto' && !hasFp16Decoder)
     ? await downloadModelAsset(
       `${origin.href}${profile.decoderFile}?sha256=${manifest.decoderSha256}`,
       manifest.decoderSha256,
@@ -490,8 +517,17 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
       'DAC decoder FP16',
     )
     : null;
-  decoderModelBuffer = decoderVariant === 'fp16-mixed' ? fp16DecoderBuffer : decoderBuffer;
-  decoderModelName = decoderVariant === 'fp16-mixed' ? 'DAC FP16 mixed' : 'DAC FP32';
+  const loadFp32Decoder = async () => {
+    if (!decoderBuffer) {
+      decoderBuffer = await downloadModelAsset(
+        `${origin.href}${profile.decoderFile}?sha256=${manifest.decoderSha256}`,
+        manifest.decoderSha256,
+        'DAC decoder FP32',
+      );
+    }
+    return decoderBuffer;
+  };
+
   const decoder = await createDecoderSession(
     fp16DecoderBuffer,
     decoderBuffer,
@@ -499,16 +535,26 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
     webgpuAdapter,
     webgpuFailure,
     decoderVariant,
+    loadFp32Decoder,
   );
+  const decoderUsesFp16 = decoderBackend === 'webgpu-fp16-mixed' ||
+    decoderBackend === 'wasm-fp16';
+  decoderModelBuffer = decoderUsesFp16 ? fp16DecoderBuffer : decoderBuffer;
+  decoderModelName = decoderUsesFp16 ? 'DAC FP16 mixed' : 'DAC FP32';
   decoderSession = decoder.session;
   decoderFallbackReason = decoder.fallbackReason;
 
   // Keep the quantizer on WASM for mobile GPU compatibility.
   // The audio decoder continues to use WebGPU when available.
-  quantizerSession = await ort.InferenceSession.create(quantizerBytes, {
-    executionProviders: ['wasm'],
-    graphOptimizationLevel: 'all',
-  });
+  quantizerSession = await withTimeout(
+    ort.InferenceSession.create(quantizerBytes, {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'all',
+    }),
+    120_000,
+    'DAC quantizer WASM session creation',
+    (lateSession) => lateSession.release(),
+  );
   quantizerBackend = 'wasm';
   quantizerFallbackReason = null;
   quantizerModelBuffer = undefined;

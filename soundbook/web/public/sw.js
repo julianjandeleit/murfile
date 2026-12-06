@@ -1,4 +1,4 @@
-const CACHE_NAME = 'soundbook-shell-v6';
+const CACHE_NAME = 'soundbook-shell-v7';
 const SHELL_URLS = [
   '/',
   '/manifest.webmanifest',
@@ -62,17 +62,17 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Revalidate runtime assets against the Worker so stale CSP or loader
-  // responses cannot persist in the service-worker cache. Retain a fresh
-  // copy for offline use and fall back to it only when the network fails.
+  // ORT runtime assets live under a versioned path (/wasm/onnxruntime-web-<version>/), so they
+  // are served cache-first: a cached copy is reused unless it is an HTML error page. Bump
+  // CACHE_NAME when the ORT version or the Worker's response headers change. (Previously every
+  // load bypassed all caches with cache: 'reload' and re-downloaded the ~30 MB WASM.)
   if (url.pathname.startsWith('/wasm/')) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
         try {
-          const freshUrl = new URL(event.request.url);
-          freshUrl.searchParams.set('sw-cache-version', CACHE_NAME);
-          const freshRequest = new Request(freshUrl, { cache: 'reload' });
-          const response = await fetch(freshRequest);
+          const hit = await cache.match(event.request);
+          if (hit && !isHtmlWasmResponse(url, hit)) return hit;
+          const response = await fetch(event.request);
           if (!response.ok || isHtmlWasmResponse(url, response)) {
             return response;
           }

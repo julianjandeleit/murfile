@@ -751,7 +751,10 @@ dacWorker.addEventListener('message', (event) => {
       : (event.data.fallbackReason ? ` ${event.data.fallbackReason}` : '');
     finishDacPreparationProgress(
       'DAC decoder ready',
-      `${quantizerLabel} + ${decoderLabel}. Model sessions were created and warmed up successfully.`,
+      `${quantizerLabel} + ${decoderLabel}. Model sessions were created and warmed up successfully.` +
+      (event.data.timings?.length
+        ? ` Timings: ${event.data.timings.map((t) => `${t.label} ${(t.ms / 1000).toFixed(1)} s`).join('; ')}.`
+        : ''),
     );
     elements.dacStatus.textContent =
       `Pinned DAC ${event.data.manifest.release} ${event.data.manifest.modelType} ready: ${quantizerLabel} + ${decoderLabel}.` +

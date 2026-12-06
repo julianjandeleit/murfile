@@ -118,6 +118,11 @@ async function serveModel(request, env, filename) {
       method: request.method,
       headers,
       redirect: "follow",
+      cf: {
+        cacheEverything: true,
+        cacheTtl: CACHE_TTL,
+        cacheTtlByStatus: { "200-299": CACHE_TTL, "400-599": 0 },
+      },
     });
   } catch (error) {
     console.error("Nextcloud model request failed:", error);
@@ -156,6 +161,10 @@ async function serveModel(request, env, filename) {
     `public, max-age=${CACHE_TTL}`,
   );
   responseHeaders.set("Cache-Tag", MODEL_CACHE_TAG);
+  responseHeaders.set(
+    "X-Upstream-Cache",
+    upstream.headers.get("cf-cache-status") ?? "none",
+  );
   responseHeaders.set("Cross-Origin-Resource-Policy", "same-origin");
 
   return new Response(

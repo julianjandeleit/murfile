@@ -13,6 +13,66 @@ let decoderModelName = 'DAC FP32';
 let decoderFallbackReason = null;
 let webgpuBroken = false;
 
+// Session creation includes the first-use compilation of the ONNX Runtime WASM and graph
+// optimization, which can take several minutes on phones. The runtime download itself has its
+// own stall timeout and is no longer part of this budget.
+const SESSION_CREATE_TIMEOUT_MS = 600_000;
+const WASM_STALL_TIMEOUT_MS = 30_000;
+let prepareTimings = [];
+
+function logPhase(label, startedAt) {
+  const ms = Math.round(performance.now() - startedAt);
+  prepareTimings.push({ label, ms });
+  console.info(`[Soundbook] ${label}: ${ms} ms`);
+}
+
+// Downloads the ORT WASM on its own, with progress and a stall timeout, so that the later
+// InferenceSession.create() finds it in the service-worker / HTTP cache instead of fetching ~30 MB
+// inside the session-creation timeout.
+async function prefetchRuntimeWasm() {
+  const url = ort.env.wasm.wasmPaths?.wasm;
+  if (!url) return;
+  const startedAt = performance.now();
+  postPrepareStage('Downloading ONNX Runtime (WASM)', 'The runtime is cached after the first download.');
+  const controller = new AbortController();
+  let stallTimer;
+  const kick = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => controller.abort(), WASM_STALL_TIMEOUT_MS);
+  };
+  kick();
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) throw new Error(`ONNX Runtime WASM download failed: ${response.status}.`);
+    const reader = response.body?.getReader();
+    if (!reader) {
+      await response.arrayBuffer();
+    } else {
+      let loaded = 0;
+      let lastProgressAt = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        kick();
+        loaded += value.byteLength;
+        const now = performance.now();
+        if (now - lastProgressAt >= 200) {
+          self.postMessage({ type: 'model-progress', name: 'ONNX Runtime WASM', loaded, total: 0 });
+          lastProgressAt = now;
+        }
+      }
+    }
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(`ONNX Runtime WASM download stalled for ${WASM_STALL_TIMEOUT_MS / 1000} seconds.`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(stallTimer);
+  }
+  logPhase('ONNX Runtime WASM download', startedAt);
+}
+
 // Leave ~2 cores free for QR scanning and the UI: ORT's WASM threads synchronize at every
 // operator, so one thread that loses its core to another busy thread stalls all the others.
 const threadingAvailable = self.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
@@ -215,12 +275,14 @@ async function createWasmDecoderSession(modelBuffer, profile, modelName) {
 
   try {
     postPrepareStage(`Creating ${modelName} WASM session`, 'ONNX Runtime is loading and optimizing the model graph. This step can take time on mobile devices.');
+    const createStartedAt = performance.now();
     session = await withTimeout(
       ort.InferenceSession.create(modelBuffer, wasmSessionOptions()),
-      120_000,
+      SESSION_CREATE_TIMEOUT_MS,
       `${modelName} WASM session creation`,
       (lateSession) => lateSession.release(),
     );
+    logPhase(`${modelName} WASM session creation`, createStartedAt);
 
     postPrepareStage(`Warming up ${modelName} on WASM`, 'Running a test inference to initialize the decoder before playback…');
     warmupTensor = new ort.Tensor(
@@ -231,7 +293,7 @@ async function createWasmDecoderSession(modelBuffer, profile, modelName) {
 
     warmupOutput = await withTimeout(
       session.run({ z: warmupTensor }),
-      120_000,
+      SESSION_CREATE_TIMEOUT_MS,
       `${modelName} WASM warmup`,
       (lateOutput) => lateOutput?.audio?.dispose(),
     );
@@ -468,6 +530,7 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
   quantizerFallbackReason = null;
   activeProfile = null;
 
+  prepareTimings = [];
   const profile = resolveSbacDacProfile({ codecProfileId: profileId });
   const origin = new URL(baseUrl, self.location.origin);
   if (origin.origin !== self.location.origin || !origin.pathname.endsWith('/')) {
@@ -568,6 +631,7 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
     45_000,
     'ONNX Runtime module loading',
   );
+  await prefetchRuntimeWasm();
 
   const quantizerBytes = await downloadModelAsset(
     `${origin.href}${profile.quantizerFile}?sha256=${manifest.quantizerSha256}`,
@@ -606,6 +670,7 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
     return decoderBuffer;
   };
 
+  const decoderSetupStartedAt = performance.now();
   const decoder = await createDecoderSession(
     fp16DecoderBuffer,
     decoderBuffer,
@@ -621,22 +686,25 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
   decoderModelName = decoderUsesFp16 ? 'DAC FP16 mixed' : 'DAC FP32';
   decoderSession = decoder.session;
   decoderFallbackReason = decoder.fallbackReason;
+  logPhase('Decoder setup (session creation, warmup and any fallback)', decoderSetupStartedAt);
 
   // Keep the quantizer on WASM for mobile GPU compatibility.
   // The audio decoder continues to use WebGPU when available.
   postPrepareStage('Creating DAC quantizer WASM session', 'Loading and optimizing the quantizer model for CPU execution…');
+  const quantizerCreateStartedAt = performance.now();
   quantizerSession = await withTimeout(
     ort.InferenceSession.create(quantizerBytes, {
       executionProviders: ['wasm'],
       graphOptimizationLevel: 'all',
     }),
-    120_000,
+    SESSION_CREATE_TIMEOUT_MS,
     'DAC quantizer WASM session creation',
     (lateSession) => lateSession.release(),
   );
   quantizerBackend = 'wasm';
   quantizerFallbackReason = null;
   quantizerModelBuffer = undefined;
+  logPhase('Quantizer WASM session creation', quantizerCreateStartedAt);
 
   activeProfile = profile;
   return {
@@ -648,6 +716,7 @@ async function prepare(baseUrl, profileId, decoderVariant = 'auto') {
     wasmThreads: wasmThreadCount,
     profileId: profile.id,
     decoderVariant,
+    timings: prepareTimings,
   };
 }
 

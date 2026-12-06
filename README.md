@@ -154,6 +154,15 @@ Open the local URL printed by Vite. The reader can scan QR pages or open a local
 
 The reader verifies the exported model files before loading them in a Web Worker. It decodes verified contiguous frames locally and waits at missing page gaps.
 
+### Experimental ORT decoder format and WebGPU limitation
+
+The optional FP16 ORT-format decoder (`DAC_EXPORT_ORT_FP16=1`) is intended to move graph optimization offline and reduce model initialization time on mobile devices. However, it currently has an important limitation with the WebGPU backend in `onnxruntime-web`:
+
+- The JSEP WebGPU implementation may not preserve the original ONNX graph's execution-provider assignments when loading a converted ORT-format model. Operators that ran on WebGPU with the original ONNX model may instead execute through WASM, causing substantial playback performance regressions even when the session requests WebGPU.
+- This behavior is tracked upstream in [onnxruntime issue #24475](https://github.com/microsoft/onnxruntime/issues/24475). An ONNX Runtime maintainer confirmed that `convert_onnx_models_to_ort.py` does not currently produce equivalent WebGPU execution behavior with JSEP. WebGPU-compatible offline conversion depends on the migration to the native WebGPU execution provider.
+
+Until that path is supported and verified with the pinned runtime and DAC model, treat the ORT decoder as experimental. Offline graph optimization does not guarantee GPU execution or real-time playback. The original FP16 ONNX decoder remains the WebGPU path, although its runtime graph optimization can make initialization very slow on mobile devices.
+
 Camera QR scanning uses ZXing-WASM in a dedicated worker. It restricts decoding to QR codes, requests up to nine symbols per frame, and enables `tryHarder` and `tryDownscale`. Rotation and inversion retries are disabled. Camera frames are prepared using an `OffscreenCanvas` in the worker. This is the tested configuration for Soundbook's multi-QR pages.
 
 ### Playback speed and browser DevTools

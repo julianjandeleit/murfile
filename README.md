@@ -158,6 +158,27 @@ Camera QR scanning uses ZXing-WASM in a dedicated worker. It restricts decoding 
 
 ## Build and host online
 
+Recommended: build with one script that runs the same steps locally and in Cloudflare:
+
+```bash
+bash scripts/build-soundbook.sh            # local build, keeps soundbook/web/public/models in dist
+bash scripts/build-soundbook.sh --deploy   # as deployed: no models in dist (the worker proxies /models/*)
+bash scripts/build-soundbook.sh --preview  # additionally serves https://localhost:4173
+```
+
+The script uses Node 22 (it re-runs itself via `npx` if the system Node is older), clears `dist/soundbook`, runs `npm run build:soundbook` (including `scripts/copy-ort-wasm.js`), and checks that no asset exceeds Cloudflare's 25 MiB limit and that `soundbook/wasm/onnxruntime-web-<version>/` matches `node_modules`. Do not call `vite build` directly and do not reuse an old `dist/`: a stale build is easy to mistake for the current one. Cloudflare build command: `bash scripts/build-soundbook.sh --deploy`. Deploy command: `npx wrangler deploy`.
+
+To confirm that local and deployed are the same build, compare the bundle names (they contain a content hash):
+
+```bash
+curl -sk https://localhost:4173/ | grep -oE 'assets/index-[A-Za-z0-9_-]+\.js'
+curl -s https://soundbook.jandeleit.org/ | grep -oE 'assets/index-[A-Za-z0-9_-]+\.js'
+```
+
+Before comparing performance, unregister the service worker (`about:serviceworkers`) and clear site data for both origins.
+
+Manual alternative:
+
 If browser playback is required, export the ONNX assets for each DAC profile you intend to use into `soundbook/web/public/models/` before building. The default export generates the 16 kHz assets; run the exporter with `--sample-rate 44100` to add the optional 44.1 kHz assets. The player selects the matching profile automatically. Then build the Soundbook app:
 
 ```bash

@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#101216" />
+    <meta name="theme-color" content="#F1EFE8" />
     <meta name="description" content="Scan Soundbook QR pages and play the reconstructed audio locally." />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -14,7 +14,7 @@
     <title>Soundbook Reader</title>
   </head>
   <body>
-    <div id="app">
+    <div id="app" data-stage="boot">
       <header class="topbar">
         <div class="brand-mark" aria-hidden="true">S</div>
         <div><div class="eyebrow">SOUNDBOOK · LOCAL AUDIO</div><h1>Soundbook Reader</h1></div>
@@ -22,10 +22,101 @@
           <a href="../murfile/">Murfile</a>
           <a href="../soundbook/" aria-current="page">Soundbook</a>
         </nav>
-        <div class="privacy-pill"><span></span> Processed on this device</div>
+        <button id="debugToggle" class="debug-toggle" type="button" aria-controls="debugDrawer" aria-expanded="false">Debug</button>
       </header>
 
-      <main class="layout">
+      <main class="stage">
+        <section class="card-boot" aria-labelledby="bootTitle">
+          <div class="boot-content">
+            <div class="brand-mark boot-mark" aria-hidden="true">S</div>
+            <div class="eyebrow">SOUNDBOOK READER</div>
+            <h2 id="bootTitle">Preparing audio decoder</h2>
+            <p id="bootNote" class="boot-note">Checking the browser cache and preparing the 16 kHz FP16 mixed decoder.</p>
+            <button id="bootPrepareButton" class="button button-primary" type="button" disabled>Checking model cache…</button>
+            <div id="dacProgressPanel" class="dac-progress-panel" hidden aria-live="polite">
+              <div class="dac-progress-meta">
+                <strong id="dacProgressLabel">Preparing DAC decoder</strong>
+                <span id="dacProgressElapsed">0s elapsed</span>
+              </div>
+              <div id="dacProgressTrack" class="dac-progress-track is-indeterminate" role="progressbar" aria-label="DAC preparation progress" aria-valuemin="0" aria-valuemax="100">
+                <span id="dacProgressFill"></span>
+              </div>
+              <p id="dacProgressHint" class="dac-progress-hint"></p>
+            </div>
+            <button id="bootContinueButton" class="button button-primary" type="button" hidden>Continue to reader</button>
+            <button id="bootRetryButton" class="button button-primary" type="button" hidden>Retry preparation</button>
+          </div>
+        </section>
+
+        <section class="card-main" aria-label="Soundbook scanner and player">
+          <section class="scanner-zone">
+            <div class="section-heading">
+              <div><div class="eyebrow">CAMERA</div><h2>Page scanner</h2></div>
+              <div class="scanner-heading-meta">
+                <div id="cameraState" class="state-chip"><span class="state-dot"></span><span>Ready</span></div>
+                <div class="next-page-inline" aria-live="polite">
+                  <span class="eyebrow">NEXT PAGE ·</span>
+                  <strong id="nextPageValue">—</strong>
+                </div>
+              </div>
+            </div>
+            <div class="video-shell">
+              <video id="video" autoplay muted playsinline></video>
+              <div class="video-placeholder" id="videoPlaceholder">
+                <strong>Camera not started</strong>
+                <span>Point the camera at a Soundbook QR page.</span>
+              </div>
+            </div>
+            <div class="camera-controls">
+              <label for="cameraSelect">Camera<select id="cameraSelect" disabled></select></label>
+              <button id="startButton" class="button button-primary" type="button">Start camera</button>
+              <button id="stopButton" class="button button-secondary" type="button" disabled>Stop</button>
+            </div>
+          </section>
+
+          <div class="main-sidebar">
+            <template id="legacyStatusMarkup"><section class="progress-zone">
+              <div class="panel-heading">
+                <div><div class="eyebrow">BOOK STATUS</div><h2>Scanning progress</h2></div>
+                <button id="resetButton" class="text-button" type="button">Reset</button>
+              </div>
+              <p id="statusTitle" class="status-title">Waiting for Soundbook pages</p>
+              <p id="statusDetail" class="status-detail">Playback starts with the first recovered page and waits at missing pages.</p>
+              <div class="metrics main-metrics">
+                <div><span>Pages complete</span><strong id="pageCount">0 / ?</strong></div>
+                <div><span>Unique fragments</span><strong id="fragmentCount">0</strong></div>
+              </div>
+              <div id="pageList" class="page-list"><span class="muted">Page details will appear after the first page is validated.</span></div>
+              <div class="active-sessions">
+                <strong>Active page-code progress</strong>
+                <div id="sessionProgress" class="muted">No active sessions</div>
+              </div>
+            </section></template>
+
+            <section class="player-zone">
+              <div class="player-heading">
+                <div><div class="eyebrow">PLAYER</div><h2>Soundbook</h2></div>
+                <div class="player-heading-actions">
+                  <div class="page-count"><span class="eyebrow">PAGES</span><strong id="pageCount">0 / ?</strong></div>
+                  <button id="playbackButton" class="player-play-button" type="button" disabled aria-label="Play audio"></button>
+                </div>
+              </div>
+              <div class="timeline-panel">
+                <div class="timeline-times">
+                  <span id="timelineElapsed">0:00</span>
+                  <span id="timelineDuration">0:00</span>
+                </div>
+                <div id="audioTimeline" class="audio-timeline" role="img" aria-label="Audio timeline with page reception markers">
+                  <div id="timelineSegments" class="timeline-segments"></div>
+                  <span id="timelinePlayhead" class="timeline-playhead" hidden></span>
+                </div>
+              </div>
+              <p id="audioStatus" class="player-status" hidden></p>
+            </section>
+          </div>
+        </section>
+      </main>
+      <template id="legacyMarkup">
         <section class="scanner-column">
           <div class="section-heading">
             <div><div class="eyebrow">CAMERA</div><h2>Page scanner</h2></div>
@@ -110,7 +201,58 @@
           <p class="local-note">Camera frames, scanned fragments, and reconstructed audio remain on this device.</p>
         </aside>
       </main>
-      <footer><span>Soundbook Reader · Prototype</span><span>QR scan: ZBar / WebAssembly</span></footer>
+      </template>
+      <aside id="debugDrawer" class="debug-drawer" hidden aria-label="Debug and application settings">
+        <div class="debug-heading"><div><div class="eyebrow">DIAGNOSTICS</div><h2>Debug & settings</h2></div><span class="muted">Local only</span></div>
+        <div id="debugFileControls" class="debug-section">
+          <strong>Local file</strong>
+          <label class="sbac-upload" for="sbacFileInput">Open an SBAC container
+            <input id="sbacFileInput" type="file" accept=".sbac,.dac,application/octet-stream" />
+          </label>
+          <p id="sbacStatus" class="status-detail">You can play a local .sbac file or scan its QR pages.</p>
+          <button id="uploadedPlaybackButton" class="button button-secondary" type="button" disabled hidden>Play uploaded SBAC</button>
+          <button id="downloadButton" class="button button-secondary" type="button" disabled hidden>Download complete CSA media object</button>
+          <p id="timelineStatus" class="timeline-status">Waiting for the first page.</p>
+          <button id="resetButton" class="text-button" type="button">Reset session</button>
+        </div>
+        <div class="debug-section">
+          <strong>Scanner</strong>
+          <p id="statusTitle" class="status-title">Waiting for Soundbook pages</p>
+          <p id="statusDetail" class="status-detail">Scan the pages to reconstruct the audio.</p>
+          <div id="debugScannerDetails"></div>
+          <div id="pageList" class="page-list"></div>
+          <div class="active-sessions">
+            <strong>Active page-code progress</strong>
+            <div id="sessionProgress" class="muted">No active sessions</div>
+          </div>
+          <div id="debugMetrics" class="debug-metrics">
+            <div><span>Unique fragments</span><strong id="fragmentCount">0</strong></div>
+            <div><span>Active sessions</span><strong id="activeCount">0</strong></div>
+            <div><span>QR detections</span><strong id="qrCount">0</strong></div>
+            <div><span>Duplicates / invalid</span><strong id="errorCount">0 / 0</strong></div>
+          </div>
+          <p id="cameraResolution" class="hint">Camera resolution will appear after startup.</p>
+          <p id="scanDiagnostics" class="hint">Scan timing will appear after the first frame.</p>
+        </div>
+        <div class="debug-section">
+          <strong>DAC decoder</strong>
+          <label for="dacDecoderModel">Decoder model
+            <select id="dacDecoderModel">
+              <option value="auto">Auto</option>
+              <option value="fp16-mixed" selected>FP16 mixed</option>
+              <option value="fp16-mixed-ort">FP16 mixed (preoptimized ORT experiment)</option>
+              <option value="fp32">FP32</option>
+            </select>
+          </label>
+          <button id="dacPrepareButton" class="button button-secondary" type="button" disabled>Dac models unavailable</button>
+          <p id="dacStatus" class="status-detail">DAC decoder models have not been prepared.</p>
+        </div>
+        <div class="debug-section">
+          <strong>Offline application</strong>
+          <button id="offlineButton" class="button button-secondary" type="button" disabled>Preparing offline app</button>
+          <p id="offlineStatus" class="status-detail">The application shell is being checked for offline use.</p>
+        </div>
+      </aside>
     </div>
     <script type="module" src="/src/devtools-warning.js"></script>
     <script type="module" src="/src/main.js"></script>

@@ -4,11 +4,14 @@ import {
   unpackSoundbookDacTokens,
   validateSbacV1Profile,
   resolveSbacDacProfile,
+  SOUNDBOOK_DAC_16K_PROFILE_ID,
 } from '../../../src/sbac-format.js';
 import { populateCameraSelect, requestCameraStream } from '../../../src/browser/camera.js';
 import { DEFAULT_SCAN_WIDTH } from '../../../src/browser/adaptive-scan-resolution.js';
 import './style.css';
+import './card.css';
 import './fallback-banner.css';
+import { initCardUi } from './card-ui.js';
 
 const $ = (id) => document.getElementById(id);
 const elements = {
@@ -47,6 +50,15 @@ const elements = {
   sbacFileInput: $('sbacFileInput'),
   sbacStatus: $('sbacStatus'),
   uploadedPlaybackButton: $('uploadedPlaybackButton'),
+  bootNote: $('bootNote'),
+  bootRetryButton: $('bootRetryButton'),
+  bootPrepareButton: $('bootPrepareButton'),
+  nextPageValue: $('nextPageValue'),
+  timelineSegments: $('timelineSegments'),
+  timelinePlayhead: $('timelinePlayhead'),
+  timelineElapsed: $('timelineElapsed'),
+  timelineDuration: $('timelineDuration'),
+  timelineStatus: $('timelineStatus'),
 };
 
 const decoder = new SoundbookDecoder();
@@ -196,6 +208,7 @@ const DAC_SAMPLES_PER_FRAME = 512;
 
 let dacPreparationStartedAt = 0;
 let dacPreparationTimer = 0;
+let timelineAnimationFrame = 0;
 let gpuHeartbeat = { at: 0, elapsedMs: 0, maxStallMs: 0 };
 
 function updateDacPreparationElapsed() {
@@ -335,42 +348,131 @@ function setCameraState(label, live = false) {
 }
 
 function updatePlaybackUi(status) {
+  updateTimelinePlayback(status);
   const isSbacBook = isSbacStatus(status);
   elements.dacPrepareButton.hidden = !isSbacBook && !uploadedDac;
-  elements.playbackButton.hidden = !isSbacBook;
+  elements.playbackButton.hidden = false;
   elements.playbackButton.disabled = !isSbacBook || !dacPrepared || !status.audioAvailable;
+  elements.playbackButton.dataset.playing = String(playbackRequested);
+  elements.playbackButton.setAttribute('aria-label', playbackRequested ? 'Pause playback' : 'Play audio');
+  elements.audioStatus.hidden = true;
+
   if (!isSbacBook) {
-    elements.audioStatus.textContent = status.format === 'CSA'
-      ? status.complete
-        ? `CSA media profile ${status.codecId} is reconstructed and can be downloaded; no matching playback decoder is installed.`
-        : `CSA media profile ${status.codecId} is being reconstructed. Playback is unavailable until a matching decoder is added.`
-      : 'Scan PCT1 frames containing CSA pages to reconstruct audio.';
+    if (status.format === 'CSA') {
+      elements.audioStatus.textContent = status.complete
+        ? 'Playback unavailable'
+        : 'Reconstructing audio…';
+      elements.audioStatus.hidden = false;
+    }
     return;
   }
 
-  elements.playbackButton.textContent = playbackRequested
-    ? 'Pause playback'
-    : dacFinished ? 'Play DAC audio again'
-      : dacNextFrame > 0 ? 'Play / resume DAC audio'
-      : 'Play DAC audio';
+  const missingPages = Array.isArray(status.missingPages) ? status.missingPages : [];
+  const firstMissing = missingPages.reduce(
+    (first, page) => Number.isInteger(page) && (first === null || page < first) ? page : first,
+    null,
+  );
   if (dacWaitingForMore && !status.complete) {
-    elements.audioStatus.textContent =
-      `Playback is waiting at the missing-page gap after frame ${dacNextFrame}. Scan the missing page to continue.`;
+    elements.audioStatus.textContent = Number.isInteger(firstMissing)
+      ? `Waiting for page ${firstMissing + 1}`
+      : 'Waiting for the next page';
+    elements.audioStatus.hidden = false;
   } else if (dacDecodeInProgress) {
-    elements.audioStatus.textContent = `Decoding DAC audio near frame ${dacNextFrame}…`;
+    elements.audioStatus.textContent = 'Preparing audio…';
+    elements.audioStatus.hidden = false;
   } else if (dacFinished) {
-    elements.audioStatus.textContent = 'DAC playback finished. Press Play to replay.';
-  } else if (status.audioAvailable) {
-    elements.audioStatus.textContent =
-      `${status.completedPages} of ${status.pageCount} pages complete. DAC playback uses contiguous verified frames and waits at gaps.`;
-  } else {
-    elements.audioStatus.textContent =
-      `Waiting for the first contiguous DAC frames. ${status.completedPages} of ${status.pageCount} pages are complete.`;
+    elements.audioStatus.textContent = 'Playback finished';
+    elements.audioStatus.hidden = false;
   }
+}
+
+function formatTimelineTime(value) {
+  const seconds = Math.max(0, Math.floor(value || 0));
+  const minutes = Math.floor(seconds / 60);
+  const remainder = String(seconds % 60).padStart(2, '0');
+  if (minutes >= 60) {
+    return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}:${remainder}`;
+  }
+  return `${minutes}:${remainder}`;
+}
+
+function animateTimelinePlayback() {
+  timelineAnimationFrame = 0;
+  updateTimelinePlayback(decoder.status);
+}
+
+function updateTimelinePlayback(status = decoder.status) {
+  const durationMicros = uploadedDac?.header?.durationMicros ?? status.audioDurationMicros ?? 0;
+  const durationSeconds = Number.isFinite(durationMicros) ? durationMicros / 1_000_000 : 0;
+  const totalFrames = uploadedDac?.header?.frameCount ?? dacFrameTotal;
+  const queuedSeconds = dacAudioContext
+    ? Math.max(0, dacScheduledUntil - dacAudioContext.currentTime)
+    : 0;
+  let progress = durationSeconds > 0 && totalFrames > 0
+    ? dacNextFrame / totalFrames - queuedSeconds / durationSeconds
+    : 0;
+  if (dacFinished) progress = 1;
+  progress = Math.max(0, Math.min(1, progress));
+
+  elements.timelinePlayhead.hidden = !(uploadedDac || status.audioAvailable) || durationSeconds <= 0 || totalFrames <= 0;
+  elements.timelinePlayhead.style.left = `${progress * 100}%`;
+  elements.timelineElapsed.textContent = formatTimelineTime(durationSeconds * progress);
+  elements.timelineDuration.textContent = formatTimelineTime(durationSeconds);
+
+  if (playbackRequested && getQueuedAudioSeconds() > 0.03) {
+    if (!timelineAnimationFrame) {
+      timelineAnimationFrame = requestAnimationFrame(animateTimelinePlayback);
+    }
+  } else if (timelineAnimationFrame) {
+    cancelAnimationFrame(timelineAnimationFrame);
+    timelineAnimationFrame = 0;
+  }
+}
+
+function renderAudioTimeline(status) {
+  const pageCount = Number.isInteger(status.pageCount) ? status.pageCount : null;
+  const missingPages = Array.isArray(status.missingPages) ? status.missingPages : [];
+  const missingPageSet = new Set(missingPages);
+  elements.timelineSegments.replaceChildren();
+
+  if (pageCount === null) {
+    elements.nextPageValue.textContent = uploadedDac ? 'FILE' : '—';
+    elements.timelineStatus.textContent = uploadedDac
+      ? 'Audio loaded from the local SBAC file.'
+      : 'Scan the first page to establish the audio timeline.';
+  } else {
+    const visiblePageCount = Math.min(pageCount, 256);
+    for (let index = 0; index < visiblePageCount; index += 1) {
+      const received = !missingPageSet.has(index);
+      const segment = document.createElement('span');
+      segment.className = `timeline-segment${received ? ' is-received' : ' is-missing'}`;
+      segment.title = `Page ${index + 1}: ${received ? 'received' : 'missing'}`;
+      segment.setAttribute('aria-hidden', 'true');
+      elements.timelineSegments.append(segment);
+    }
+
+    const firstMissing = missingPages.reduce(
+      (first, page) => Number.isInteger(page) && (first === null || page < first) ? page : first,
+      null,
+    );
+    const receivedCount = Number.isFinite(status.completedPages)
+      ? status.completedPages
+      : pageCount - missingPageSet.size;
+    elements.nextPageValue.textContent = firstMissing === null
+      ? 'DONE'
+      : String(firstMissing + 1).padStart(2, '0');
+    elements.timelineStatus.textContent = `${receivedCount} / ${pageCount} pages`;
+    if (pageCount > visiblePageCount) {
+      elements.timelineStatus.textContent += ` · first ${visiblePageCount} shown`;
+    }
+  }
+
+  updateTimelinePlayback(status);
 }
 
 function renderStatus() {
   const status = decoder.status;
+  renderAudioTimeline(status);
   const firstDacRange = activeDacSource()?.getTokenFrames(0, 1);
   const activeProfileId = firstDacRange
     ? resolveSbacDacProfile(firstDacRange.header).id
@@ -649,6 +751,7 @@ qrWorker.addEventListener('message', (event) => {
     recordQrTaskDuration();
     elements.scanDiagnostics.textContent = `Scan failed: ${event.data.message}`;
     elements.statusDetail.textContent = `QR recognition: ${event.data.message}`;
+    window.dispatchEvent(new Event('soundbook-debug-error'));
     if (playbackRequested) void continueDacPlayback();
   }
 });
@@ -771,6 +874,11 @@ dacWorker.addEventListener('message', (event) => {
     dacPrepared = true;
     dacPreparedProfileId = event.data.profileId;
     dacPreparedDecoderVariant = event.data.decoderVariant ?? 'auto';
+    if (event.data.profileId === SOUNDBOOK_DAC_16K_PROFILE_ID) {
+      try {
+        localStorage.setItem('soundbook-dac-16k-last-successful-variant', event.data.decoderVariant ?? 'auto');
+      } catch {}
+    }
     if (event.data.decoderBackend === 'wasm' || event.data.decoderBackend === 'wasm-fp16') {
       showCpuFallbackBanner(event.data.fallbackReason ?? 'decoder unavailable');
     } else {
@@ -868,12 +976,14 @@ dacWorker.addEventListener('message', (event) => {
     elements.dacPrepareButton.textContent = 'Retry DAC preparation';
     elements.dacDecoderModel.disabled = false;
     elements.dacStatus.textContent = `DAC preparation failed: ${event.data.message}`;
+    window.dispatchEvent(new Event('soundbook-debug-error'));
     updateUploadedDacUi();
     updatePlaybackUi(decoder.status);
   } else if (event.data?.type === 'decode-error') {
     pendingDacDecodes.delete(event.data.requestId);
     dacDecodeInProgress = false;
     elements.dacStatus.textContent = `DAC decode failed: ${event.data.message}`;
+    window.dispatchEvent(new Event('soundbook-debug-error'));
     updateUploadedDacUi();
     updatePlaybackUi(decoder.status);
   } else if (event.data?.type === 'decoded') {
@@ -974,6 +1084,7 @@ function handleDacWorkerFailure(message) {
   elements.dacPrepareButton.textContent = 'Retry DAC preparation';
   elements.dacDecoderModel.disabled = false;
   elements.dacStatus.textContent = `DAC decoder worker failed: ${message}`;
+  window.dispatchEvent(new Event('soundbook-debug-error'));
   updateUploadedDacUi();
   updatePlaybackUi(decoder.status);
 }
@@ -1129,7 +1240,16 @@ async function prepareOfflineShell() {
     'The application shell is prepared. Track playback data remains QR-only and is not cached.';
 }
 
-elements.dacDecoderModel.addEventListener('change', () => {
+elements.dacDecoderModel.addEventListener('change', () => {  if (document.getElementById('app')?.dataset.stage === 'boot') {
+    elements.dacProgressPanel.classList.remove('is-complete', 'is-error');
+    elements.dacProgressPanel.hidden = true;
+    $('bootContinueButton').hidden = true;
+    elements.bootPrepareButton.hidden = false;
+    elements.bootPrepareButton.disabled = false;
+    elements.bootPrepareButton.textContent = 'Prepare selected decoder';
+    elements.dacPrepareButton.hidden = true;
+  }
+
   playbackRequested = false;
   clearTimeout(dacPumpTimer);
   for (const source of dacSources) source.stop();
@@ -1152,10 +1272,22 @@ elements.dacDecoderModel.addEventListener('change', () => {
   updatePlaybackUi(decoder.status);
 });
 
+elements.bootPrepareButton.addEventListener('click', () => {
+  if (elements.bootPrepareButton.disabled || dacPreparing || dacPrepared) return;
+  elements.bootPrepareButton.disabled = true;
+  elements.bootPrepareButton.hidden = true;
+  elements.dacPrepareButton.hidden = false;
+  elements.dacPrepareButton.disabled = false;
+  elements.dacPrepareButton.click();
+  elements.dacPrepareButton.hidden = true;
+});
+
 elements.dacPrepareButton.addEventListener('click', () => {
  void (async () => {
    elements.dacPrepareButton.disabled = true;
    elements.dacPrepareButton.textContent = 'Preparing DAC models';
+   elements.bootPrepareButton.hidden = true;
+   elements.bootPrepareButton.disabled = true;
    hideCpuFallbackBanner();
    dacPreparing = true;
    startDacPreparationProgress(
@@ -1170,13 +1302,17 @@ elements.dacPrepareButton.addEventListener('click', () => {
      const available = Math.max(0, (estimate.quota ?? 0) - (estimate.usage ?? 0));
      storageNote = ` Browser storage has approximately ${(available / 1_048_576).toFixed(0)} MiB available.`;
    }
-   if (storage?.persist) await storage.persist();
+   try {
+     const persistRequest = storage?.persist?.();
+     if (persistRequest && typeof persistRequest.catch === 'function') {
+       void persistRequest.catch(() => {});
+     }
+   } catch {}
    const source = activeDacSource();
    const firstRange = source?.getTokenFrames(0, 1);
-   if (!firstRange) {
-     throw new Error('The first DAC frame is not available yet. Scan the first Soundbook page first.');
-   }
-   const profile = resolveSbacDacProfile(firstRange.header);
+   const profile = firstRange
+     ? resolveSbacDacProfile(firstRange.header)
+     : resolveSbacDacProfile({ codecProfileId: SOUNDBOOK_DAC_16K_PROFILE_ID });
    dacPrepared = false;
    dacPreparedProfileId = null;
    dacPreparedDecoderVariant = null;
@@ -1211,6 +1347,93 @@ elements.offlineButton.addEventListener('click', () => {
   });
 });
 
+renderStatus();
+
+initCardUi({
+  onRetry: () => elements.dacPrepareButton.click(),
+});
+
+async function getCachedModelResponse(url) {
+  try {
+    const response = await fetch(url, {
+      cache: 'only-if-cached',
+      mode: 'same-origin',
+    });
+    return response.ok ? response : null;
+  } catch {
+    return null;
+  }
+}
+
+async function selectBootDecoderVariant() {
+  elements.bootPrepareButton.textContent = 'Download and prepare decoder';
+  const defaultVariant = 'fp16-mixed';
+  const manifestResponse = await getCachedModelResponse('/models/dac_16k_manifest.json');
+  if (!manifestResponse) {
+    elements.bootNote.textContent =
+      'Required model files are not cached. They will be downloaded only after you start preparation.';
+    return defaultVariant;
+  }
+
+  let manifest;
+  try {
+    manifest = await manifestResponse.json();
+  } catch {
+    return defaultVariant;
+  }
+
+  let previousVariant = null;
+  try {
+    previousVariant = localStorage.getItem('soundbook-dac-16k-last-successful-variant');
+  } catch {}
+
+  if (previousVariant === 'fp32' &&
+      typeof manifest.decoderFile === 'string' &&
+      /^[0-9a-f]{64}$/i.test(manifest.decoderSha256 ?? '')) {
+    const fp32Url = `/models/${manifest.decoderFile}?sha256=${manifest.decoderSha256}`;
+    if (await getCachedModelResponse(fp32Url)) {
+      elements.bootNote.textContent =
+        'Your previously successful 16 kHz FP32 decoder is cached. Preparation starts when you press the button.';
+      elements.bootPrepareButton.textContent = 'Prepare cached decoder';
+      return 'fp32';
+    }
+  }
+
+  const quantizerCached = typeof manifest.quantizerFile === 'string' &&
+    /^[0-9a-f]{64}$/i.test(manifest.quantizerSha256 ?? '')
+    ? Boolean(await getCachedModelResponse(
+      `/models/${manifest.quantizerFile}?sha256=${manifest.quantizerSha256}`,
+    ))
+    : false;
+  const fp16Cached = typeof manifest.decoderFp16File === 'string' &&
+    /^[0-9a-f]{64}$/i.test(manifest.decoderFp16Sha256 ?? '')
+    ? Boolean(await getCachedModelResponse(
+      `/models/${manifest.decoderFp16File}?sha256=${manifest.decoderFp16Sha256}`,
+    ))
+    : false;
+
+  elements.bootNote.textContent = quantizerCached && fp16Cached
+    ? 'The 16 kHz quantizer and FP16 mixed decoder are cached. Preparation starts when you press the button.'
+    : 'Missing model files will be downloaded only after you press the button.';
+  elements.bootPrepareButton.textContent = quantizerCached && fp16Cached
+    ? 'Prepare cached decoder'
+    : 'Download and prepare decoder';
+  return defaultVariant;
+}
+
+async function startBootPreparation() {
+  const decoderVariant = await selectBootDecoderVariant();
+  elements.dacDecoderModel.value = decoderVariant;
+  elements.dacPrepareButton.hidden = true;
+  elements.dacPrepareButton.disabled = false;
+  elements.bootPrepareButton.disabled = false;
+}
+
+void startBootPreparation().catch((error) => {
+  elements.bootNote.textContent = `Could not start decoder preparation: ${error.message}`;
+  elements.bootRetryButton.hidden = false;
+});
+
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js')
     .then(() => navigator.serviceWorker.ready)
@@ -1228,4 +1451,3 @@ if ('serviceWorker' in navigator) {
   elements.offlineButton.disabled = true;
   elements.offlineStatus.textContent = 'This browser does not support offline app preparation.';
 }
-renderStatus();

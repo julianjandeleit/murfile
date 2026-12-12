@@ -1,14 +1,20 @@
 .cpu-fallback-banner {
-  position: sticky;
-  top: 0;
+  position: fixed;
   z-index: 1000;
-  margin: 0;
-  padding: 0.75rem 1rem;
-  background: #b00020;
+  right: 8px;
+  bottom: 8px;
+  left: 8px;
+  width: min(720px, calc(100% - 16px));
+  margin: 0 auto;
+  padding: 10px 13px;
+  border: 1px solid #ffb4a9;
+  border-radius: 10px;
+  background: #8f1729;
   color: #fff;
+  font-size: 11px;
   font-weight: 600;
-  line-height: 1.35;
-  border-bottom: 3px solid #ffb4a9;
+  line-height: 1.4;
+  box-shadow: 0 8px 25px rgb(0 0 0 / 35%);
 }
 
 .cpu-fallback-banner[hidden] {
@@ -17,7 +23,7 @@
 
 .cpu-fallback-banner small {
   display: block;
-  margin-top: 0.25rem;
+  margin-top: 3px;
   font-weight: 400;
   overflow-wrap: anywhere;
 }

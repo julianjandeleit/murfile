@@ -1355,11 +1355,10 @@ initCardUi({
 
 async function getCachedModelResponse(url) {
   try {
-    const response = await fetch(url, {
-      cache: 'only-if-cached',
-      mode: 'same-origin',
-    });
-    return response.ok ? response : null;
+    const cache = await caches.open('soundbook-models-v1');
+    const request = new Request(new URL(url, location.origin).href);
+    const response = await cache.match(request);
+    return response?.ok ? response : null;
   } catch {
     return null;
   }

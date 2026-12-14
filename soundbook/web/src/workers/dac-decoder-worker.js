@@ -227,9 +227,14 @@ async function downloadModelAsset(url, expectedHash, name) {
   }
 
   const result = bytes.subarray(0, loaded);
-  if (await crypto.subtle.digest('SHA-256', result).then((digest) =>
+  const actualHash = await crypto.subtle.digest('SHA-256', result).then((digest) =>
     Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join(''),
-  ) !== expectedHash.toLowerCase()) {
+  );
+  if (actualHash !== expectedHash.toLowerCase()) {
+    try {
+      const modelCache = await caches.open('soundbook-models-v1');
+      await modelCache.delete(url);
+    } catch {}
     throw new Error(`${name} SHA-256 integrity check failed.`);
   }
 

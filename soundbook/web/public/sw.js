@@ -1,4 +1,5 @@
 const CACHE_NAME = 'soundbook-shell-v8';
+const MODEL_CACHE_NAME = 'soundbook-models-v1';
 const SHELL_URLS = [
   '/',
   '/manifest.webmanifest',
@@ -9,6 +10,20 @@ function isHtmlWasmResponse(url, response) {
   const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
   const isRuntimeAsset = url.pathname.endsWith('.wasm') || url.pathname.endsWith('.mjs');
   return isRuntimeAsset && contentType === 'text/html';
+}
+
+async function storeModelResponse(cache, request, response) {
+  await cache.put(request, response);
+  const requestUrl = new URL(request.url);
+  const keys = await cache.keys();
+  await Promise.all(keys
+    .filter((key) => {
+      const cachedUrl = new URL(key.url);
+      return cachedUrl.origin === requestUrl.origin &&
+        cachedUrl.pathname === requestUrl.pathname &&
+        cachedUrl.search !== requestUrl.search;
+    })
+    .map((key) => cache.delete(key)));
 }
 
 self.addEventListener('install', (event) => {
@@ -38,7 +53,8 @@ self.addEventListener('message', (event) => {
       .then((cache) => Promise.all(urls
         .filter((url) => {
           const parsed = new URL(url, self.location.origin);
-          return parsed.origin === self.location.origin;
+          return parsed.origin === self.location.origin &&
+            !parsed.pathname.startsWith('/models/');
         })
         .map(async (url) => {
           const request = new Request(url, { cache: 'reload' });
@@ -66,6 +82,51 @@ self.addEventListener('fetch', (event) => {
   // are served cache-first: a cached copy is reused unless it is an HTML error page. Bump
   // CACHE_NAME when the ORT version or the Worker's response headers change. (Previously every
   // load bypassed all caches with cache: 'reload' and re-downloaded the ~30 MB WASM.)
+  if (url.pathname.startsWith('/models/')) {
+    let finishCacheWrite;
+    const cacheWriteLifetime = new Promise((resolve) => {
+      finishCacheWrite = resolve;
+    });
+    event.waitUntil(cacheWriteLifetime);
+
+    event.respondWith((async () => {
+      let cache;
+      let cached = null;
+      try {
+        cache = await caches.open(MODEL_CACHE_NAME);
+        cached = await cache.match(event.request);
+      } catch {}
+
+      const isManifest = url.pathname.endsWith('_manifest.json');
+      if (cached && !isManifest) {
+        finishCacheWrite();
+        return cached;
+      }
+
+      let response;
+      try {
+        response = await fetch(event.request);
+      } catch {
+        finishCacheWrite();
+        return cached || Response.error();
+      }
+
+      if (!response.ok || !cache) {
+        finishCacheWrite();
+        return cached || response;
+      }
+
+      const cacheWrite = isManifest
+        ? cache.put(event.request, response.clone())
+        : storeModelResponse(cache, event.request, response.clone());
+      finishCacheWrite(cacheWrite.catch((error) => {
+        console.warn('[Soundbook] Model cache write failed:', error);
+      }));
+      return response;
+    })());
+    return;
+  }
+
   if (url.pathname.startsWith('/wasm/')) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
@@ -107,10 +168,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Model files are large and are cached by the HTTP cache / Cloudflare. Never buffer them
-  // through the service worker: cache.put() below is awaited before the response is returned,
-  // so the page would get no response headers until the whole model had been stored.
-  if (url.pathname.startsWith('/models/')) return;
 
   event.respondWith(
     caches.open(CACHE_NAME).then((cache) => cache.match(event.request)).then((cached) => {

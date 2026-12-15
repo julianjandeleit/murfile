@@ -31,7 +31,11 @@ rm -rf "$OUT"
 npm run build:soundbook
 
 if [ "$MODE" = deploy ]; then
-  rm -rf "$OUT/models"   # served by the Cloudflare worker from Nextcloud
+  # Large runtime assets are served by the Worker, not uploaded as static assets.
+  # DAC models come from Nextcloud; ONNX Runtime WASM comes from GitHub.
+  rm -rf "$OUT/models" "$OUT/wasm"
+  test ! -e "$OUT/models" && test ! -e "$OUT/wasm"
+  echo "Excluded Nextcloud models and GitHub-proxied WASM from deployment assets."
 elif ! ls "$OUT"/models/*.onnx >/dev/null 2>&1; then
   echo "WARNING: no models in $OUT/models; export them first (see README)" >&2
 fi

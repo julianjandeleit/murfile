@@ -1,9 +1,9 @@
-const CACHE_NAME = 'soundbook-shell-v9';
+const CACHE_NAME = 'soundbook-shell-20261215T151243Z';
 const MODEL_CACHE_NAME = 'soundbook-models-v1';
 const SHELL_URLS = [
   '/',
-  '/manifest.webmanifest?v=2',
-  '/icon.svg?v=2',
+  '/manifest.webmanifest?v=20261215T151243Z',
+  '/icon.svg?v=20261215T151243Z',
 ];
 
 function isHtmlWasmResponse(url, response) {
@@ -38,7 +38,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((names) => Promise.all(
-        names.filter((name) => name.startsWith('soundbook-shell-') && name !== CACHE_NAME)
+        names.filter((name) => name !== CACHE_NAME && name !== MODEL_CACHE_NAME)
           .map((name) => caches.delete(name)),
       ))
       .then(() => self.clients.claim()),
@@ -152,7 +152,7 @@ self.addEventListener('fetch', (event) => {
   // Keep the latest HTML in the shell cache for offline fallback.
   if (event.request.mode === 'navigate') {
     event.respondWith(
-      fetch(event.request).then(async (response) => {
+      fetch(new Request(event.request, { cache: 'no-store' })).then(async (response) => {
         if (response.ok) {
           const cache = await caches.open(CACHE_NAME);
           await cache.put(event.request, response.clone());

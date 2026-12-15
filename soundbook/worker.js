@@ -254,6 +254,24 @@ export default {
       return serveModel(request, env, filename);
     }
 
-    return env.ASSETS.fetch(request);
+    const assetResponse = await env.ASSETS.fetch(request);
+    const isMutableAppEntry =
+      url.pathname === "/" ||
+      url.pathname.endsWith(".html") ||
+      url.pathname === "/sw.js" ||
+      url.pathname === "/manifest.webmanifest" ||
+      url.pathname === "/icon.svg";
+
+    if (!isMutableAppEntry || !assetResponse.ok) return assetResponse;
+
+    const headers = new Headers(assetResponse.headers);
+    headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
+    headers.set("Cloudflare-CDN-Cache-Control", "no-store");
+
+    return new Response(assetResponse.body, {
+      status: assetResponse.status,
+      statusText: assetResponse.statusText,
+      headers,
+    });
   },
 };

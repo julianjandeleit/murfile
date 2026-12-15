@@ -1434,8 +1434,13 @@ void startBootPreparation().catch((error) => {
 });
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js')
-    .then(() => navigator.serviceWorker.ready)
+  navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+    .then((registration) => {
+      void registration.update().catch((error) => {
+        console.warn('[Soundbook] Service worker update check failed:', error);
+      });
+      return navigator.serviceWorker.ready;
+    })
     .then(() => {
       elements.offlineButton.disabled = false;
       elements.offlineButton.textContent = 'Prepare offline app';

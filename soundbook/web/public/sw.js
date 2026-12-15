@@ -1,9 +1,9 @@
-const CACHE_NAME = 'soundbook-shell-v8';
+const CACHE_NAME = 'soundbook-shell-v9';
 const MODEL_CACHE_NAME = 'soundbook-models-v1';
 const SHELL_URLS = [
   '/',
-  '/manifest.webmanifest',
-  '/icon.svg',
+  '/manifest.webmanifest?v=2',
+  '/icon.svg?v=2',
 ];
 
 function isHtmlWasmResponse(url, response) {

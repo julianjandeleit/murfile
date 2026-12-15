@@ -204,7 +204,8 @@ body {
 html, body { background: #F1EFE8 !important; color: #242A26; }
 body { background: #F1EFE8; }
 .topbar { border-color: #DADBD2; }
-.brand-mark { color: #FAF9F5; background: #365B4A; }
+.brand-mark { overflow: hidden; color: transparent; background: transparent; }
+.brand-mark img { display: block; width: 100%; height: 100%; object-fit: contain; border-radius: inherit; }
 .eyebrow { color: #777C73; }
 .app-switcher { border-color: #DADBD2; background: #FAF9F5; }
 .app-switcher a { color: #777C73; }

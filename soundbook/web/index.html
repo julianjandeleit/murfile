@@ -8,15 +8,15 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="/icon.svg" />
+    <link rel="manifest" href="/manifest.webmanifest?v=2" />
+    <link rel="icon" href="/icon.svg?v=2" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icon.svg?v=2" />
     <title>Soundbook Reader</title>
   </head>
   <body>
     <div id="app" data-stage="boot">
       <header class="topbar">
-        <div class="brand-mark" aria-hidden="true">S</div>
+        <div class="brand-mark" aria-hidden="true"><img src="/icon.svg?v=2" alt="" /></div>
         <div><div class="eyebrow">SOUNDBOOK · LOCAL AUDIO</div><h1>Soundbook Reader</h1></div>
         <nav class="app-switcher" aria-label="Switch decoder">
           <a href="../murfile/">Murfile</a>
@@ -28,7 +28,7 @@
       <main class="stage">
         <section class="card-boot" aria-labelledby="bootTitle">
           <div class="boot-content">
-            <div class="brand-mark boot-mark" aria-hidden="true">S</div>
+            <div class="brand-mark boot-mark" aria-hidden="true"><img src="/icon.svg?v=2" alt="" /></div>
             <div class="eyebrow">SOUNDBOOK READER</div>
             <h2 id="bootTitle">Preparing audio decoder</h2>
             <p id="bootNote" class="boot-note">Checking the browser cache and preparing the 16 kHz FP16 mixed decoder.</p>

@@ -1,6 +1,6 @@
 {
-  "name": "Murfile Soundbook Reader",
-  "short_name": "Soundbook",
+  "name": "Soundbook Reader",
+  "short_name": "Soundbook Reader",
   "description": "Scan and reconstruct offline Soundbook QR pages locally.",
   "start_url": "/",
   "scope": "/",

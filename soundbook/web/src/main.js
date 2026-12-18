@@ -102,6 +102,7 @@ let frameSubmittedAt = 0;
 let selectedCameraId = '';
 let decodedQrCount = 0;
 let playbackRequested = false;
+let autoStartAfterTwoPagesTriggered = false;
 let lastScanError = '';
 let cpuPressureState = 'unavailable';
 let cpuPressureObserver;
@@ -572,6 +573,7 @@ function renderStatus() {
   }
   updateUploadedDacUi();
   updatePlaybackUi(status);
+  maybeAutoStartAfterTwoPages(status);
 }
 
 async function loadSbdacFile(file) {
@@ -912,6 +914,7 @@ dacWorker.addEventListener('message', (event) => {
       decoderWarning;
     updateUploadedDacUi();
     updatePlaybackUi(decoder.status);
+    maybeAutoStartAfterTwoPages(decoder.status);
     if (playbackRequested) void continueDacPlayback();
   } else if (event.data?.type === 'prepare-stage') {
     setDacPreparationProgress(
@@ -1129,6 +1132,21 @@ async function toggleDacPlayback(expectedDirect) {
   updatePlaybackUi(decoder.status);
 }
 
+function maybeAutoStartAfterTwoPages(status = decoder.status) {
+  if (
+    autoStartAfterTwoPagesTriggered ||
+    playbackRequested ||
+    !dacPrepared ||
+    !isSbacStatus(status) ||
+    !status.audioAvailable ||
+    !Number.isInteger(status.completedPages) ||
+    status.completedPages < 2
+  ) return;
+
+  autoStartAfterTwoPagesTriggered = true;
+  void toggleDacPlayback(false);
+}
+
 elements.startButton.addEventListener('click', () => {
   elements.startButton.disabled = true;
   void startCamera().catch((error) => {
@@ -1166,6 +1184,7 @@ elements.resetButton.addEventListener('click', () => {
   decodedQrCount = 0;
   lastScanError = '';
   playbackRequested = false;
+  autoStartAfterTwoPagesTriggered = false;
   clearTimeout(dacPumpTimer);
   for (const source of dacSources) source.stop();
   dacSources.clear();

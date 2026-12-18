@@ -20,6 +20,12 @@ export async function populateCameraSelect(select, selectedCameraId = '', { came
   return select.value;
 }
 
+// The QR scan only ever looks at DEFAULT_SCAN_WIDTH (1440 px), so a camera stream much wider than
+// that costs ISP/memory bandwidth, heat and battery without adding information. 1920 px leaves
+// margin for a clean downscale. ?camw=max restores the old behaviour (sensor maximum, any fps).
+export const CAMERA_TARGET_WIDTH = 1920;
+export const CAMERA_MAX_FRAME_RATE = 15;
+
 export async function requestCameraStream(selectedCameraId = '', {
   unavailableMessage = 'This browser does not provide camera access through getUserMedia.',
   insecureMessage = 'Camera access requires HTTPS or localhost.',
@@ -31,17 +37,18 @@ export async function requestCameraStream(selectedCameraId = '', {
     throw new Error(insecureMessage);
   }
 
+  // Test knobs: ?camw=max (legacy sensor maximum), ?camw=1280 (custom target width), ?camfps=10.
+  const camParams = new URLSearchParams(globalThis.location?.search ?? '');
+  const maxResolution = camParams.get('camw') === 'max';
+  const targetWidth = maxResolution ? 3840 : Number(camParams.get('camw')) || CAMERA_TARGET_WIDTH;
+  const frameRate = Number(camParams.get('camfps')) || CAMERA_MAX_FRAME_RATE;
+  const sizeConstraints = maxResolution
+    ? { width: { ideal: 3840 }, height: { ideal: 2160 } }
+    : { width: { ideal: targetWidth } };
+  const rateConstraints = maxResolution ? {} : { frameRate: { ideal: frameRate, max: frameRate } };
   const constraints = selectedCameraId
-    ? {
-      deviceId: { exact: selectedCameraId },
-      width: { ideal: 3840 },
-      height: { ideal: 2160 },
-    }
-    : {
-      facingMode: { ideal: 'environment' },
-      width: { ideal: 3840 },
-      height: { ideal: 2160 },
-    };
+    ? { deviceId: { exact: selectedCameraId }, ...sizeConstraints, ...rateConstraints }
+    : { facingMode: { ideal: 'environment' }, ...sizeConstraints, ...rateConstraints };
 
   let stream;
   try {
@@ -99,9 +106,15 @@ export async function requestCameraStream(selectedCameraId = '', {
     }
   }
 
-  const resolutionCandidates = [...candidates.values()]
+  // Only upgrade when the stream is narrower than needed, and then to the smallest size that
+  // is wide enough. Legacy mode (?camw=max) still walks from the largest candidate down.
+  const needsUpgrade = maxResolution || !(current.width >= targetWidth);
+  const resolutionCandidates = !needsUpgrade ? [] : [...candidates.values()]
     .filter(({ width, height }) => width !== current.width || height !== current.height)
-    .sort((a, b) => b.width * b.height - a.width * a.height);
+    .filter(({ width }) => maxResolution || width >= targetWidth)
+    .sort((a, b) => maxResolution
+      ? b.width * b.height - a.width * a.height
+      : a.width * a.height - b.width * b.height);
   let resolutionWarning = '';
   if (resolutionCandidates.length && typeof track.applyConstraints !== 'function') {
     resolutionWarning = 'This browser cannot request a higher camera resolution.';
@@ -125,7 +138,7 @@ export async function requestCameraStream(selectedCameraId = '', {
 
   const settings = track.getSettings?.() ?? {};
   if (Number.isFinite(maxWidth) && Number.isFinite(maxHeight) &&
-      settings.width < maxWidth && settings.height < maxHeight && !resolutionWarning) {
+      maxResolution && settings.width < maxWidth && settings.height < maxHeight && !resolutionWarning) {
     resolutionWarning = 'The camera did not select its reported maximum resolution.';
   }
   const resolution = {

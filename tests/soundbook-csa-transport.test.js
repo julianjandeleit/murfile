@@ -185,6 +185,7 @@ test('SoundbookDecoder exposes only complete contiguous DAC token frames', async
   }
   const initialRange = decoder.getDacTokenFrames(0, 8);
   assert.equal(initialRange.frameCount, 3);
+  assert.equal(decoder.status.chunkCapacity, chunkCapacity);
   assert.deepEqual(initialRange.tokens, tokens.subarray(0, 27));
 
   for (let pageIndex = 1; pageIndex < pageCount - 1; pageIndex += 1) {

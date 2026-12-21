@@ -173,6 +173,7 @@ export class SoundbookDecoder {
       pageCount: metadata?.pageCount ?? null,
       completedPages: this.#pages.size,
       contiguousPageCount,
+      chunkCapacity: metadata?.chunkCapacity ?? null,
       missingPages,
       availablePages: [...this.#pages.keys()].sort((a, b) => a - b),
       activeSessions,

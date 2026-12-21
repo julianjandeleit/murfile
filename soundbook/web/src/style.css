@@ -82,6 +82,25 @@ select { min-width: 0; color: #eef0f3; border: 1px solid #39414d; border-radius:
 .session-line { display: flex; justify-content: space-between; gap: 8px; margin: 5px 0; color: #b7c0cc; }
 .session-line progress { width: 42%; height: 8px; accent-color: var(--accent); }
 audio { width: 100%; margin-top: 14px; }
+.autoplay-setting { display: flex; flex-direction: row; align-items: center; gap: 9px; margin-top: 13px; color: var(--muted); font-size: 11px; }
+.autoplay-setting select { min-width: 100px; padding: 7px 9px; font-size: 11px; }
+.page-navigation { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; }
+.page-navigation button { min-height: 34px; padding: 0 11px; border: 1px solid #3b444f; border-radius: 8px; color: #d3d8df; background: #232932; font-size: 10px; font-weight: 650; white-space: nowrap; }
+.page-navigation button:disabled { cursor: not-allowed; opacity: .4; }
+.page-navigation-status { flex: 1; color: var(--muted); font-size: 10px; text-align: center; font-variant-numeric: tabular-nums; }
+.song-history-zone { margin-top: 18px; padding: 18px; border: 1px solid var(--line); border-radius: 15px; background: linear-gradient(140deg, #1c2128, #171b21); }
+.song-history-heading { display: flex; align-items: center; justify-content: space-between; }
+.song-history-list { display: flex; flex-direction: column; gap: 8px; margin: 13px 0 0; padding: 0; list-style: none; }
+.song-history-list li { display: flex; align-items: baseline; gap: 12px; min-width: 0; padding: 9px 11px; border: 1px solid #2d343e; border-radius: 8px; background: #191e25; color: #d3d8df; font-size: 11px; }
+.song-history-list .song-history-index { flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+.song-history-list code { min-width: 0; overflow-wrap: anywhere; color: var(--accent); font-size: 10px; }
+#scanNextSongButton { margin-top: 13px; }
+@media (max-width: 560px) {
+  .page-navigation { flex-wrap: wrap; }
+  .page-navigation-status { order: -1; flex-basis: 100%; }
+  .page-navigation button { flex: 1; }
+  .autoplay-setting { justify-content: flex-start; }
+}
 audio[hidden], #downloadButton[hidden] { display: none; }
 .button-download { width: 100%; margin-top: 12px; }
 .local-note { margin-top: 12px; }

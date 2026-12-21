@@ -111,9 +111,33 @@
                   <span id="timelinePlayhead" class="timeline-playhead" hidden></span>
                 </div>
               </div>
+              <label class="autoplay-setting" for="autoPlayAfterPages">
+                Auto-play after
+                <select id="autoPlayAfterPages">
+                  <option value="1">1 page</option>
+                  <option value="2">2 pages</option>
+                  <option value="3" selected>3 pages</option>
+                  <option value="4">4 pages</option>
+                  <option value="5">5 pages</option>
+                </select>
+              </label>
+              <div class="page-navigation" aria-label="Page navigation">
+                <button id="previousPageButton" type="button" disabled>Previous page</button>
+                <span id="pageNavigationStatus" aria-live="polite">Scan consecutive pages to enable navigation.</span>
+                <button id="nextPageButton" type="button" disabled>Next page</button>
+              </div>
               <p id="audioStatus" class="player-status" hidden></p>
             </section>
           </div>
+        </section>
+        <section class="song-history-zone" aria-labelledby="songHistoryTitle">
+          <div class="song-history-heading">
+            <div><div class="eyebrow">SESSION HISTORY</div><h2 id="songHistoryTitle">Completed songs</h2></div>
+          </div>
+          <ol id="songHistoryList" class="song-history-list">
+            <li class="muted">Completed songs will appear here during this session.</li>
+          </ol>
+          <button id="scanNextSongButton" class="button button-secondary" type="button" hidden>Scan next song</button>
         </section>
       </main>
       <template id="legacyMarkup">

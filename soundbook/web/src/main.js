@@ -59,9 +59,61 @@ const elements = {
   timelineElapsed: $('timelineElapsed'),
   timelineDuration: $('timelineDuration'),
   timelineStatus: $('timelineStatus'),
+  previousPageButton: $('previousPageButton'),
+  nextPageButton: $('nextPageButton'),
+  pageNavigationStatus: $('pageNavigationStatus'),
+  autoPlayAfterPages: $('autoPlayAfterPages'),
+  scanNextSongButton: $('scanNextSongButton'),
+  songHistoryList: $('songHistoryList'),
 };
 
 const decoder = new SoundbookDecoder();
+
+function readAutoPlayAfterPages() {
+  try {
+    const value = Number(localStorage.getItem('soundbook-auto-play-after-pages'));
+    return [1, 2, 3, 4, 5].includes(value) ? value : 3;
+  } catch {
+    return 3;
+  }
+}
+
+autoPlayAfterPages = readAutoPlayAfterPages();
+elements.autoPlayAfterPages.value = String(autoPlayAfterPages);
+
+function renderCompletedSongHistory() {
+  elements.songHistoryList.replaceChildren();
+  if (completedSongs.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'muted';
+    empty.textContent = 'Completed songs will appear here during this session.';
+    elements.songHistoryList.append(empty);
+    return;
+  }
+
+  completedSongs.forEach((bookId, index) => {
+    const item = document.createElement('li');
+    const number = document.createElement('span');
+    number.className = 'song-history-index';
+    number.textContent = `${index + 1}.`;
+    const id = document.createElement('code');
+    id.textContent = bookId;
+    item.append(number, id);
+    elements.songHistoryList.append(item);
+  });
+}
+
+function recordCompletedSong(status) {
+  if (!status.complete || status.codec !== 'sbac-container' ||
+      typeof status.bookId !== 'string' || !status.bookId ||
+      completedSongIds.has(status.bookId)) return;
+
+  completedSongIds.add(status.bookId);
+  completedSongs.push(status.bookId);
+  renderCompletedSongHistory();
+}
+
+renderCompletedSongHistory();
 
 // Permanent (not dismissible) warning while the audio decoder runs on the CPU instead of the GPU.
 const cpuFallbackBanner = document.createElement('div');
@@ -102,7 +154,10 @@ let frameSubmittedAt = 0;
 let selectedCameraId = '';
 let decodedQrCount = 0;
 let playbackRequested = false;
-let autoStartAfterTwoPagesTriggered = false;
+let autoStartAfterPageThresholdTriggered = false;
+let autoPlayAfterPages = 3;
+const completedSongIds = new Set();
+const completedSongs = [];
 let lastScanError = '';
 let cpuPressureState = 'unavailable';
 let cpuPressureObserver;
@@ -350,6 +405,7 @@ function setCameraState(label, live = false) {
 
 function updatePlaybackUi(status) {
   updateTimelinePlayback(status);
+  renderPageNavigation(status);
   const isSbacBook = isSbacStatus(status);
   elements.dacPrepareButton.hidden = !isSbacBook && !uploadedDac;
   elements.playbackButton.hidden = false;
@@ -430,6 +486,110 @@ function updateTimelinePlayback(status = decoder.status) {
   }
 }
 
+function getPageBoundaryData(status = decoder.status) {
+  if (!isSbacStatus(status) ||
+      !Number.isSafeInteger(status.chunkCapacity) ||
+      !Number.isInteger(status.contiguousPageCount) ||
+      status.contiguousPageCount < 1) return undefined;
+
+  const header = activeDacSource()?.getTokenFrames(0, 1)?.header;
+  if (!header) return undefined;
+  const bitsPerFrame = header.codebookCount * header.bitsPerToken;
+  if (!Number.isFinite(bitsPerFrame) || bitsPerFrame <= 0) return undefined;
+
+  return {
+    header,
+    pageLimit: Math.min(status.contiguousPageCount, status.pageCount),
+    bitsPerFrame,
+  };
+}
+
+function getPageBoundaryFrame(pageIndex, status, data) {
+  const byteOffset = Math.max(0, pageIndex * status.chunkCapacity - data.header.headerLength);
+  return Math.min(
+    data.header.frameCount,
+    Math.floor(byteOffset * 8 / data.bitsPerFrame),
+  );
+}
+
+function findPageBoundary(status, data, currentFrame, direction) {
+  let low = 0;
+  let high = data.pageLimit;
+  const before = (frameIndex) => direction < 0
+    ? frameIndex < currentFrame - 0.5
+    : frameIndex <= currentFrame + 0.5;
+
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (before(getPageBoundaryFrame(middle, status, data))) low = middle + 1;
+    else high = middle;
+  }
+
+  const pageIndex = direction > 0 ? low : low - 1;
+  if (pageIndex < 0 || pageIndex >= data.pageLimit) return undefined;
+  return {
+    pageIndex,
+    frameIndex: getPageBoundaryFrame(pageIndex, status, data),
+  };
+}
+
+function getCurrentPlaybackFrame(header) {
+  const queuedSeconds = dacAudioContext
+    ? Math.max(0, dacScheduledUntil - dacAudioContext.currentTime)
+    : 0;
+  const queuedFrames = queuedSeconds * header.sampleRate / header.samplesPerFrame;
+  return Math.max(0, Math.min(header.frameCount, dacNextFrame - queuedFrames));
+}
+
+function renderPageNavigation(status = decoder.status) {
+  const data = getPageBoundaryData(status);
+  if (!data) {
+    elements.previousPageButton.disabled = true;
+    elements.nextPageButton.disabled = true;
+    elements.pageNavigationStatus.textContent = 'Scan consecutive pages to enable navigation.';
+    return;
+  }
+
+  const currentFrame = getCurrentPlaybackFrame(data.header);
+  const current = findPageBoundary(status, data, currentFrame, 0);
+  const previous = findPageBoundary(status, data, currentFrame, -1);
+  const next = findPageBoundary(status, data, currentFrame, 1);
+  elements.previousPageButton.disabled = !previous;
+  elements.nextPageButton.disabled = !next;
+  elements.pageNavigationStatus.textContent =
+    `Page ${(current?.pageIndex ?? 0) + 1} · ${status.contiguousPageCount} / ${status.pageCount} loaded`;
+}
+
+function seekToPageBoundary(direction) {
+  const status = decoder.status;
+  const data = getPageBoundaryData(status);
+  if (!data) return;
+
+  const currentFrame = getCurrentPlaybackFrame(data.header);
+  const target = findPageBoundary(status, data, currentFrame, direction);
+  if (!target) return;
+
+  const resumePlayback = playbackRequested;
+  playbackRequested = false;
+  clearTimeout(dacPumpTimer);
+  for (const source of dacSources) {
+    try {
+      source.stop();
+    } catch {}
+  }
+  dacSources.clear();
+  pendingDacDecodes.clear();
+  dacNextFrame = target.frameIndex;
+  dacScheduledUntil = dacAudioContext?.currentTime ?? 0;
+  dacFinished = false;
+  dacWaitingForMore = false;
+  playbackRequested = resumePlayback;
+
+  updateUploadedDacUi();
+  updatePlaybackUi(status);
+  if (resumePlayback) void continueDacPlayback();
+}
+
 function renderAudioTimeline(status) {
   const pageCount = Number.isInteger(status.pageCount) ? status.pageCount : null;
   const missingPages = Array.isArray(status.missingPages) ? status.missingPages : [];
@@ -473,6 +633,7 @@ function renderAudioTimeline(status) {
 
 function renderStatus() {
   const status = decoder.status;
+  recordCompletedSong(status);
   renderAudioTimeline(status);
   const firstDacRange = activeDacSource()?.getTokenFrames(0, 1);
   const activeProfileId = firstDacRange
@@ -572,8 +733,9 @@ function renderStatus() {
         : 'Prepare DAC decoder';
   }
   updateUploadedDacUi();
+  elements.scanNextSongButton.hidden = !(status.complete && isSbacStatus(status));
   updatePlaybackUi(status);
-  maybeAutoStartAfterTwoPages(status);
+  maybeAutoStartAfterPageCount(status);
 }
 
 async function loadSbdacFile(file) {
@@ -914,7 +1076,7 @@ dacWorker.addEventListener('message', (event) => {
       decoderWarning;
     updateUploadedDacUi();
     updatePlaybackUi(decoder.status);
-    maybeAutoStartAfterTwoPages(decoder.status);
+    maybeAutoStartAfterPageCount(decoder.status);
     if (playbackRequested) void continueDacPlayback();
   } else if (event.data?.type === 'prepare-stage') {
     setDacPreparationProgress(
@@ -983,8 +1145,13 @@ dacWorker.addEventListener('message', (event) => {
     updateUploadedDacUi();
     updatePlaybackUi(decoder.status);
   } else if (event.data?.type === 'decode-error') {
+    const pending = pendingDacDecodes.get(event.data.requestId);
     pendingDacDecodes.delete(event.data.requestId);
     dacDecodeInProgress = false;
+    if (!pending) {
+      if (playbackRequested) void continueDacPlayback();
+      return;
+    }
     elements.dacStatus.textContent = `DAC decode failed: ${event.data.message}`;
     window.dispatchEvent(new Event('soundbook-debug-error'));
     updateUploadedDacUi();
@@ -1000,7 +1167,11 @@ dacWorker.addEventListener('message', (event) => {
     }
     pendingDacDecodes.delete(event.data.requestId);
     dacDecodeInProgress = false;
-    if (!pending || !playbackRequested || pending.direct !== Boolean(uploadedDac)) return;
+    if (!pending) {
+      if (playbackRequested) void continueDacPlayback();
+      return;
+    }
+    if (!playbackRequested || pending.direct !== Boolean(uploadedDac)) return;
 
     const pcm = new Float32Array(event.data.pcm);
     const cropStart = pending.contextFrames * pending.samplesPerFrame;
@@ -1132,20 +1303,40 @@ async function toggleDacPlayback(expectedDirect) {
   updatePlaybackUi(decoder.status);
 }
 
-function maybeAutoStartAfterTwoPages(status = decoder.status) {
+function maybeAutoStartAfterPageCount(status = decoder.status) {
+  const requiredPages = Number.isInteger(status.pageCount)
+    ? Math.min(autoPlayAfterPages, status.pageCount)
+    : autoPlayAfterPages;
   if (
-    autoStartAfterTwoPagesTriggered ||
+    autoStartAfterPageThresholdTriggered ||
     playbackRequested ||
     !dacPrepared ||
     !isSbacStatus(status) ||
     !status.audioAvailable ||
     !Number.isInteger(status.completedPages) ||
-    status.completedPages < 2
+    status.completedPages < requiredPages ||
+    !activeDacSource()?.getTokenFrames(0, 1)
   ) return;
 
-  autoStartAfterTwoPagesTriggered = true;
+  autoStartAfterPageThresholdTriggered = true;
   void toggleDacPlayback(false);
 }
+
+elements.autoPlayAfterPages.addEventListener('change', () => {
+  const selected = Number(elements.autoPlayAfterPages.value);
+  if (![1, 2, 3, 4, 5].includes(selected)) return;
+  autoPlayAfterPages = selected;
+  try {
+    localStorage.setItem('soundbook-auto-play-after-pages', String(selected));
+  } catch {}
+  maybeAutoStartAfterPageCount(decoder.status);
+});
+
+elements.previousPageButton.addEventListener('click', () => seekToPageBoundary(-1));
+elements.nextPageButton.addEventListener('click', () => seekToPageBoundary(1));
+elements.scanNextSongButton.addEventListener('click', () => {
+  if (decoder.status.complete && isSbacStatus(decoder.status)) resetCurrentSong();
+});
 
 elements.startButton.addEventListener('click', () => {
   elements.startButton.disabled = true;
@@ -1178,22 +1369,25 @@ elements.cameraSelect.addEventListener('change', () => {
     elements.startButton.click();
   }
 });
-elements.resetButton.addEventListener('click', () => {
+function resetCurrentSong() {
   decoder.reset();
   uploadedDac = undefined;
   decodedQrCount = 0;
   lastScanError = '';
   playbackRequested = false;
-  autoStartAfterTwoPagesTriggered = false;
+  autoStartAfterPageThresholdTriggered = false;
   clearTimeout(dacPumpTimer);
-  for (const source of dacSources) source.stop();
+  for (const source of dacSources) {
+    try {
+      source.stop();
+    } catch {}
+  }
   dacSources.clear();
   pendingDacDecodes.clear();
   dacNextFrame = 0;
   dacFrameTotal = 0;
   dacFinished = false;
-  dacDecodeInProgress = false;
-  dacPumpStarting = false;
+  // Keep worker-busy flags set until an already-running worker task reports back.
   dacWaitingForMore = false;
   dacScheduledUntil = 0;
   if (dacAudioContext?.state === 'running') void dacAudioContext.suspend();
@@ -1205,7 +1399,9 @@ elements.resetButton.addEventListener('click', () => {
   elements.sbacStatus.textContent = 'You can play a local .sbac file or scan its QR pages.';
   updateUploadedDacUi();
   renderStatus();
-});
+}
+
+elements.resetButton.addEventListener('click', resetCurrentSong);
 elements.downloadButton.addEventListener('click', () => {
   const bytes = decoder.result;
   if (!bytes) return;

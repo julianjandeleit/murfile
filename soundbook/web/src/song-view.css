@@ -12,3 +12,7 @@
   min-height: 0;
   overflow: auto;
 }
+
+#app .song-history-index {
+  display: none;
+}

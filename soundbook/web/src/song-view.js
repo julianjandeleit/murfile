@@ -13,7 +13,7 @@ const another = document.createElement('button');
 another.type = 'button';
 another.className = 'button button-primary';
 another.textContent = 'Scan another song';
-list.after(another);
+document.querySelector('.camera-controls').append(another);
 
 function updateLabel() {
   const count = list.querySelectorAll('li:not(.muted)').length;

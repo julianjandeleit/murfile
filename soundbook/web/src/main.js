@@ -112,8 +112,8 @@ function renderCompletedSongHistory() {
     select.className = 'song-history-select';
     select.disabled = !entry;
     select.textContent = entry
-      ? `${bookId} · ${formatTimelineTime(entry.header.durationMicros / 1_000_000)}`
-      : bookId;
+      ? `Song ${index + 1} · ${formatTimelineTime(entry.header.durationMicros / 1_000_000)}`
+      : `Song ${index + 1}`;
     if (entry && uploadedDac === entry) select.setAttribute('aria-current', 'true');
     select.addEventListener('click', () => selectSong(bookId));
     item.append(number, select);

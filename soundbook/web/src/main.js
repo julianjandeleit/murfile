@@ -71,6 +71,10 @@ let autoStartAfterPageThresholdTriggered = false;
 let autoPlayAfterPages = 3;
 const completedSongIds = new Set();
 const completedSongs = [];
+// Completed songs are kept as direct DAC sources (header + tokens) together with every PCM chunk
+// that was ever decoded for them, so switching songs or seeking back never decodes twice.
+const songLibrary = new Map();
+let livePcmStore;
 
 const decoder = new SoundbookDecoder();
 
@@ -101,9 +105,17 @@ function renderCompletedSongHistory() {
     const number = document.createElement('span');
     number.className = 'song-history-index';
     number.textContent = `${index + 1}.`;
-    const id = document.createElement('code');
-    id.textContent = bookId;
-    item.append(number, id);
+    const entry = songLibrary.get(bookId);
+    const select = document.createElement('button');
+    select.type = 'button';
+    select.className = 'song-history-select';
+    select.disabled = !entry;
+    select.textContent = entry
+      ? `${bookId} · ${formatTimelineTime(entry.header.durationMicros / 1_000_000)}`
+      : bookId;
+    if (entry && uploadedDac === entry) select.setAttribute('aria-current', 'true');
+    select.addEventListener('click', () => selectSong(bookId));
+    item.append(number, select);
     elements.songHistoryList.append(item);
   });
 }
@@ -115,6 +127,7 @@ function recordCompletedSong(status) {
 
   completedSongIds.add(status.bookId);
   completedSongs.push(status.bookId);
+  archiveCompletedSong(status);
   renderCompletedSongHistory();
 }
 
@@ -410,7 +423,9 @@ function updatePlaybackUi(status) {
   const isSbacBook = isSbacStatus(status);
   elements.dacPrepareButton.hidden = !isSbacBook && !uploadedDac;
   elements.playbackButton.hidden = false;
-  elements.playbackButton.disabled = !isSbacBook || !dacPrepared || !status.audioAvailable;
+  elements.playbackButton.disabled = uploadedDac
+    ? !dacPrepared
+    : !isSbacBook || !dacPrepared || !status.audioAvailable;
   elements.playbackButton.dataset.playing = String(playbackRequested);
   elements.playbackButton.setAttribute('aria-label', playbackRequested ? 'Pause playback' : 'Play audio');
   elements.audioStatus.hidden = true;
@@ -542,7 +557,8 @@ function getCurrentPlaybackFrame(header) {
   return Math.max(0, Math.min(header.frameCount, dacNextFrame - queuedFrames));
 }
 
-function renderPageNavigation(status = decoder.status) {
+function renderPageNavigation(liveStatus = decoder.status) {
+  const status = uploadedDac?.navStatus ?? liveStatus;
   const data = getPageBoundaryData(status);
   if (!data) {
     elements.previousPageButton.disabled = true;
@@ -562,7 +578,7 @@ function renderPageNavigation(status = decoder.status) {
 }
 
 function seekToPageBoundary(direction) {
-  const status = decoder.status;
+  const status = uploadedDac?.navStatus ?? decoder.status;
   const data = getPageBoundaryData(status);
   if (!data) return;
 
@@ -579,7 +595,8 @@ function seekToPageBoundary(direction) {
     } catch {}
   }
   dacSources.clear();
-  pendingDacDecodes.clear();
+  // Keep in-flight decodes: their PCM is still stored, only playback of it is skipped.
+  for (const pendingDecode of pendingDacDecodes.values()) pendingDecode.stale = true;
   dacNextFrame = target.frameIndex;
   dacScheduledUntil = dacAudioContext?.currentTime ?? 0;
   dacFinished = false;
@@ -587,7 +604,7 @@ function seekToPageBoundary(direction) {
   playbackRequested = resumePlayback;
 
   updateUploadedDacUi();
-  updatePlaybackUi(status);
+  updatePlaybackUi(decoder.status);
   if (resumePlayback) void continueDacPlayback();
 }
 
@@ -950,6 +967,24 @@ async function pumpDacPlayback() {
   const source = activeDacSource();
   if (!playbackRequested || !source) return;
 
+  // Frames that were decoded before (earlier playback, a seek back, a song switch) are played
+  // straight from the PCM store without running the decoder again.
+  const cachedStore = uploadedDac ? uploadedDac.pcmStore : livePcmStore;
+  if (cachedStore && dacNextFrame < cachedStore.have.length && cachedStore.have[dacNextFrame]) {
+    const limit = Math.min(cachedStore.have.length, dacNextFrame + DAC_CORE_FRAMES);
+    let end = dacNextFrame;
+    while (end < limit && cachedStore.have[end]) end += 1;
+    const spf = cachedStore.samplesPerFrame;
+    dacFrameTotal = cachedStore.have.length;
+    dacWaitingForMore = false;
+    scheduleChunk(
+      cachedStore.samples.subarray(dacNextFrame * spf, end * spf),
+      cachedStore.sampleRate,
+      end - dacNextFrame,
+    );
+    return;
+  }
+
   let headerRange;
   let range;
   let profile;
@@ -996,8 +1031,12 @@ async function pumpDacPlayback() {
   }
 
   const availableCoreFrames = range.frameCount - leftContext;
-  if (availableCoreFrames < 1) {
-    dacWaitingForMore = !decoder.complete;
+  // A decode costs a full fixed-size window (webgpuWindowFrames) however few frames it covers, so
+  // decoding a partial chunk every time a page arrives collapses throughput. Unless the book is
+  // complete, wait until a whole chunk plus its right-hand context is available.
+  const fullChunkFrames = profile.coreFrames + profile.contextFrames;
+  if (availableCoreFrames < 1 || (!source.complete && availableCoreFrames < fullChunkFrames)) {
+    dacWaitingForMore = !source.complete;
     updatePlaybackUi(decoder.status);
     return;
   }
@@ -1019,6 +1058,7 @@ async function pumpDacPlayback() {
     direct: source.direct,
     startFrame: dacNextFrame,
     totalSamples: Math.round(range.header.durationMicros * profile.sampleRate / 1_000_000),
+    store: activePcmStore(range.header, profile),
     submittedAt: performance.now(),
   });
   dacWorker.postMessage({
@@ -1172,6 +1212,11 @@ dacWorker.addEventListener('message', (event) => {
       if (playbackRequested) void continueDacPlayback();
       return;
     }
+    storeDecodedPcm(pending, event.data);
+    if (pending.stale) {
+      if (playbackRequested) void continueDacPlayback();
+      return;
+    }
     if (!playbackRequested || pending.direct !== Boolean(uploadedDac)) return;
 
     const pcm = new Float32Array(event.data.pcm);
@@ -1205,7 +1250,7 @@ dacWorker.addEventListener('message', (event) => {
       ? ` GPU unavailable: ${event.data.decoderFallbackReason ?? 'decoder unavailable'}.${wasmThreadWarning}`
       : (event.data.decoderFallbackReason ? ` ${event.data.decoderFallbackReason}` : '');
     elements.dacStatus.textContent =
-      `DAC ${(event.data.quantizerBackend ?? 'wasm').toUpperCase()} quantizer + ${decoderLabel}: ${realtimeFactor.toFixed(2)}× real time. ` +
+      `DAC ${(event.data.quantizerBackend ?? 'wasm').toUpperCase()} quantizer + ${decoderLabel}: ${realtimeFactor.toFixed(2)}× real time (${pending.coreFrames} frames). ` +
       `Tensor: ${event.data.tensorMs.toFixed(0)} ms; ` +
       `quantizer: ${event.data.quantizerMs.toFixed(0)} ms; ` +
       `decoder: ${event.data.decoderMs.toFixed(0)} ms ` +
@@ -1215,39 +1260,134 @@ dacWorker.addEventListener('message', (event) => {
       `DAC round trip ${dacRoundTripMs.toFixed(0)} ms (outside worker ${dacOutsideWorkerMs.toFixed(0)} ms). ` +
       `Workload: CPU ${cpuPressureState}; QR interval ${(getPlaybackScanIntervalMs() / 1000).toFixed(1)} s.` + decoderWarning;
 
-    const buffer = dacAudioContext.createBuffer(1, coreSamples, pending.sampleRate);
-    buffer.copyToChannel(pcm.subarray(cropStart, cropEnd), 0);
-    const source = dacAudioContext.createBufferSource();
-    source.buffer = buffer;
-    source.connect(dacAudioContext.destination);
-    const startAt = Math.max(dacAudioContext.currentTime + 0.04, dacScheduledUntil);
-    dacScheduledUntil = startAt + buffer.duration;
-    dacNextFrame += pending.coreFrames;
-    dacSources.add(source);
-    source.addEventListener('ended', () => {
-      dacSources.delete(source);
-      if (activeDacSource()?.complete &&
-          dacNextFrame >= dacFrameTotal &&
-          dacSources.size === 0) {
-        playbackRequested = false;
-        dacFinished = true;
-      }
-      if (playbackRequested) void continueDacPlayback();
-      updateUploadedDacUi();
-      updatePlaybackUi(decoder.status);
-    }, { once: true });
-    source.start(startAt);
-
-    if (dacScheduledUntil - dacAudioContext.currentTime < 4) {
-      void continueDacPlayback();
-    } else {
-      clearTimeout(dacPumpTimer);
-      dacPumpTimer = setTimeout(() => void continueDacPlayback(), 750);
-    }
-    updateUploadedDacUi();
-    updatePlaybackUi(decoder.status);
+    scheduleChunk(pcm.subarray(cropStart, cropEnd), pending.sampleRate, pending.coreFrames);
   }
 });
+
+function scheduleChunk(samples, sampleRate, coreFrames) {
+  const buffer = dacAudioContext.createBuffer(1, samples.length, sampleRate);
+  buffer.copyToChannel(samples, 0);
+  const source = dacAudioContext.createBufferSource();
+  source.buffer = buffer;
+  source.connect(dacAudioContext.destination);
+  const startAt = Math.max(dacAudioContext.currentTime + 0.04, dacScheduledUntil);
+  dacScheduledUntil = startAt + buffer.duration;
+  dacNextFrame += coreFrames;
+  dacSources.add(source);
+  source.addEventListener('ended', () => {
+    dacSources.delete(source);
+    if (activeDacSource()?.complete &&
+        dacNextFrame >= dacFrameTotal &&
+        dacSources.size === 0) {
+      playbackRequested = false;
+      dacFinished = true;
+    }
+    if (playbackRequested) void continueDacPlayback();
+    updateUploadedDacUi();
+    updatePlaybackUi(decoder.status);
+  }, { once: true });
+  source.start(startAt);
+
+  if (dacScheduledUntil - dacAudioContext.currentTime < 4) {
+    void continueDacPlayback();
+  } else {
+    clearTimeout(dacPumpTimer);
+    dacPumpTimer = setTimeout(() => void continueDacPlayback(), 750);
+  }
+  updateUploadedDacUi();
+  updatePlaybackUi(decoder.status);
+}
+
+function createPcmStore(header, profile) {
+  return {
+    sampleRate: profile.sampleRate,
+    samplesPerFrame: profile.samplesPerFrame,
+    have: new Uint8Array(header.frameCount),
+    samples: new Float32Array(header.frameCount * profile.samplesPerFrame),
+  };
+}
+
+function activePcmStore(header, profile) {
+  if (uploadedDac) return (uploadedDac.pcmStore ??= createPcmStore(header, profile));
+  return (livePcmStore ??= createPcmStore(header, profile));
+}
+
+function storeDecodedPcm(pending, data) {
+  const store = pending.store;
+  if (!store) return;
+  const pcm = data.pcm;
+  const spf = store.samplesPerFrame;
+  const cropStart = pending.contextFrames * spf;
+  const offset = pending.startFrame * spf;
+  const coreSamples = Math.min(pending.coreFrames * spf, pending.totalSamples - offset);
+  if (coreSamples < 1 || pcm.length < cropStart + coreSamples ||
+      offset + coreSamples > store.samples.length) return;
+  store.samples.set(pcm.subarray(cropStart, cropStart + coreSamples), offset);
+  store.have.fill(
+    1,
+    pending.startFrame,
+    Math.min(store.have.length, pending.startFrame + Math.ceil(coreSamples / spf)),
+  );
+}
+
+function archiveCompletedSong(status) {
+  if (songLibrary.has(status.bookId)) return;
+  const bytes = decoder.result;
+  if (!bytes) return;
+  try {
+    const container = parseSbacContainer(bytes);
+    validateSbacV1Profile(container);
+    const tokens = unpackSoundbookDacTokens(container.payload, container);
+    const profile = resolveSbacDacProfile(container);
+    livePcmStore ??= createPcmStore(container, profile);
+    songLibrary.set(status.bookId, {
+      bookId: status.bookId,
+      header: container,
+      tokens,
+      fileName: status.bookId,
+      pcmStore: livePcmStore,
+      navStatus: {
+        format: 'CSA',
+        codec: 'sbac-container',
+        chunkCapacity: status.chunkCapacity,
+        contiguousPageCount: status.pageCount,
+        pageCount: status.pageCount,
+      },
+    });
+  } catch (error) {
+    console.warn('[Soundbook] Could not archive the completed song:', error);
+  }
+}
+
+function selectSong(bookId) {
+  const entry = songLibrary.get(bookId);
+  if (!entry) return;
+  if (uploadedDac === entry) {
+    void toggleDacPlayback(true);
+    return;
+  }
+
+  playbackRequested = false;
+  clearTimeout(dacPumpTimer);
+  for (const source of dacSources) {
+    try {
+      source.stop();
+    } catch {}
+  }
+  dacSources.clear();
+  for (const pendingDecode of pendingDacDecodes.values()) pendingDecode.stale = true;
+  uploadedDac = entry;
+  dacNextFrame = 0;
+  dacFrameTotal = entry.header.frameCount;
+  dacScheduledUntil = dacAudioContext?.currentTime ?? 0;
+  dacFinished = false;
+  dacWaitingForMore = false;
+
+  renderCompletedSongHistory();
+  updateUploadedDacUi();
+  updatePlaybackUi(decoder.status);
+  void toggleDacPlayback(true);
+}
 
 function handleDacWorkerFailure(message) {
   dacPreparing = false;
@@ -1311,6 +1451,7 @@ function maybeAutoStartAfterPageCount(status = decoder.status) {
   if (
     autoStartAfterPageThresholdTriggered ||
     playbackRequested ||
+    uploadedDac ||
     !dacPrepared ||
     !isSbacStatus(status) ||
     !status.audioAvailable ||
@@ -1361,7 +1502,7 @@ elements.uploadedPlaybackButton.addEventListener('click', () => {
   void toggleDacPlayback(true);
 });
 elements.playbackButton.addEventListener('click', () => {
-  void toggleDacPlayback(false);
+  void toggleDacPlayback(Boolean(uploadedDac));
 });
 elements.cameraSelect.addEventListener('change', () => {
   selectedCameraId = elements.cameraSelect.value;
@@ -1377,6 +1518,8 @@ function resetCurrentSong() {
   lastScanError = '';
   playbackRequested = false;
   autoStartAfterPageThresholdTriggered = false;
+  // Completed songs keep their PCM store in songLibrary; only the live pointer is dropped.
+  livePcmStore = undefined;
   clearTimeout(dacPumpTimer);
   for (const source of dacSources) {
     try {

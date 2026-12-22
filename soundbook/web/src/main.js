@@ -67,6 +67,11 @@ const elements = {
   songHistoryList: $('songHistoryList'),
 };
 
+let autoStartAfterPageThresholdTriggered = false;
+let autoPlayAfterPages = 3;
+const completedSongIds = new Set();
+const completedSongs = [];
+
 const decoder = new SoundbookDecoder();
 
 function readAutoPlayAfterPages() {

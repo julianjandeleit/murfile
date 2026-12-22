@@ -1,0 +1,14 @@
+#app[data-stage='boot'] .song-toggle,
+#app .scan-history-zone,
+#app #scanNextSongButton,
+#app:not([data-view='songs']) .song-history-zone,
+#app[data-view='songs'] .card-main {
+  display: none !important;
+}
+
+#app[data-view='songs'] .song-history-zone {
+  display: block !important;
+  grid-column: 1 / -1;
+  min-height: 0;
+  overflow: auto;
+}

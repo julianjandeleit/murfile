@@ -66,6 +66,10 @@ const elements = {
   scanNextSongButton: $('scanNextSongButton'),
   songHistoryList: $('songHistoryList'),
   scanHistoryList: $('scanHistoryList'),
+  scanGridOverlay: $('scanGridOverlay'),
+  scanGridPage: $('scanGridPage'),
+  scanGridCount: $('scanGridCount'),
+  scanGridCells: $('scanGridCells'),
 };
 
 let autoStartAfterPageThresholdTriggered = false;
@@ -650,8 +654,60 @@ function renderAudioTimeline(status) {
   updateTimelinePlayback(status);
 }
 
+function renderScanGrid(scanGrid) {
+  if (!scanGrid) {
+    elements.scanGridOverlay.hidden = true;
+    elements.scanGridCells.replaceChildren();
+    return;
+  }
+
+  const { sourceSymbols, repairSymbols } = scanGrid;
+  const symbolCount = sourceSymbols + repairSymbols;
+  if (!Number.isSafeInteger(symbolCount) || symbolCount < 1 ||
+      !Array.isArray(scanGrid.receivedSymbolIds)) return;
+
+  // Reproduce the encoder's row-major interleaving of repair symbols.
+  const repairPositions = new Set(
+    Array.from(
+      { length: repairSymbols },
+      (_, index) => Math.floor(((index + 1) * symbolCount) / (repairSymbols + 1)),
+    ),
+  );
+  const received = new Set(scanGrid.receivedSymbolIds);
+  const cells = document.createDocumentFragment();
+  let sourceIndex = 0;
+  let repairIndex = 0;
+  let scannedCount = 0;
+
+  for (let position = 0; position < symbolCount; position += 1) {
+    const symbolId = repairPositions.has(position)
+      ? sourceSymbols + repairIndex++
+      : sourceIndex++;
+    const scanned = received.has(symbolId);
+    if (scanned) scannedCount += 1;
+    const cell = document.createElement('span');
+    cell.className = `scan-grid-cell${scanned ? ' is-scanned' : ''}`;
+    cell.setAttribute('aria-hidden', 'true');
+    cells.append(cell);
+  }
+
+  const columns = Math.ceil(Math.sqrt(symbolCount));
+  elements.scanGridCells.style.gridTemplateColumns = `repeat(${columns}, 8px)`;
+  elements.scanGridCells.replaceChildren(cells);
+  elements.scanGridCells.setAttribute(
+    'aria-label',
+    `${scannedCount} of ${symbolCount} QR codes scanned`,
+  );
+  elements.scanGridPage.textContent = Number.isInteger(scanGrid.pageIndex)
+    ? `PAGE ${String(scanGrid.pageIndex + 1).padStart(2, '0')}`
+    : 'PAGE · SCANNING';
+  elements.scanGridCount.textContent = `${scannedCount}/${symbolCount}`;
+  elements.scanGridOverlay.hidden = false;
+}
+
 function renderStatus() {
   const status = decoder.status;
+  renderScanGrid(decoder.scanGrid);
   recordCompletedSong(status);
   renderAudioTimeline(status);
   const firstDacRange = activeDacSource()?.getTokenFrames(0, 1);

@@ -1,5 +1,5 @@
 import { FileDecoder, isPctCandidate } from './decoder.js';
-import { pctTransferId } from './pct-protocol.js';
+import { parsePctFrame } from './pct-protocol.js';
 import {
   parseSbacContainer,
   parseSbacHeader,
@@ -42,6 +42,7 @@ export class SoundbookDecoder {
   #bookMetadata;
   #audioBytes;
   #dacHeader;
+  #latestScanGrid;
 
   constructor() {
     this.reset();
@@ -53,6 +54,7 @@ export class SoundbookDecoder {
     this.#completedTransfers.clear();
     this.#seenFrames.clear();
     this.#pages.clear();
+    this.#latestScanGrid = undefined;
     this.#bookMetadata = undefined;
     this.#audioBytes = undefined;
     this.#dacHeader = undefined;
@@ -64,6 +66,18 @@ export class SoundbookDecoder {
 
   get complete() {
     return this.#audioBytes !== undefined;
+  }
+
+  // Read only by the UI after a completed QR batch, never in the camera-frame loop.
+  get scanGrid() {
+    const grid = this.#latestScanGrid;
+    if (!grid) return undefined;
+    return {
+      pageIndex: grid.pageIndex,
+      sourceSymbols: grid.sourceSymbols,
+      repairSymbols: grid.repairSymbols,
+      receivedSymbolIds: [...grid.receivedSymbolIds],
+    };
   }
 
   get result() {
@@ -279,7 +293,8 @@ export class SoundbookDecoder {
     if (this.complete) return { kind: 'book-complete', audioBytes: this.result, status: this.status };
 
     try {
-      const transferId = pctTransferId(text);
+      const frame = parsePctFrame(text);
+      const transferId = frame.transferId;
       if (this.#seenFrames.has(text)) {
         this.duplicatesIgnored += 1;
         return { kind: 'duplicate', status: this.status };
@@ -292,7 +307,15 @@ export class SoundbookDecoder {
 
       let session = this.#sessions.get(transferId);
       if (!session) {
-        session = { decoder: new FileDecoder() };
+        session = {
+          decoder: new FileDecoder(),
+          scanGrid: {
+            pageIndex: null,
+            sourceSymbols: frame.sourceSymbols,
+            repairSymbols: frame.repairSymbols,
+            receivedSymbolIds: new Set(),
+          },
+        };
         this.#sessions.set(transferId, session);
       }
       const result = session.decoder.add(text);
@@ -304,6 +327,8 @@ export class SoundbookDecoder {
         this.redundantFragments += 1;
         return { kind: 'redundant', status: this.status };
       }
+      session.scanGrid.receivedSymbolIds.add(frame.encodingSymbolId);
+      this.#latestScanGrid = session.scanGrid;
       this.fragmentsReceived += 1;
       if (!session.decoder.complete) return { kind: 'fragment', status: this.status };
 
@@ -313,7 +338,10 @@ export class SoundbookDecoder {
       this.#completedTransfers.add(transferId);
       const page = parseCsaPageEnvelope(payload);
       if (!page) throw new Error('Completed PCT1 block is not a CSA page.');
-      return await this.#acceptChunk(page);
+      const accepted = await this.#acceptChunk(page);
+      session.scanGrid.pageIndex = page.pageIndex;
+      this.#latestScanGrid = session.scanGrid;
+      return accepted;
     } catch (error) {
       this.invalidFrames += 1;
       return {

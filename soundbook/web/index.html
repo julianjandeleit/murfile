@@ -62,6 +62,13 @@
             </div>
             <div class="video-shell">
               <video id="video" autoplay muted playsinline></video>
+              <div id="scanGridOverlay" class="scan-grid-overlay" hidden role="group" aria-label="Current page QR scan progress">
+                <div class="scan-grid-meta">
+                  <strong id="scanGridPage">PAGE · SCANNING</strong>
+                  <span id="scanGridCount">0/16</span>
+                </div>
+                <div id="scanGridCells" class="scan-grid-cells" aria-label="Scanned QR codes"></div>
+              </div>
               <div class="video-placeholder" id="videoPlaceholder">
                 <strong>Camera not started</strong>
                 <span>Point the camera at a Soundbook QR page.</span>

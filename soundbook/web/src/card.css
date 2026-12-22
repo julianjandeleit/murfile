@@ -112,6 +112,44 @@ body {
 .video-placeholder strong { font-size: 13px; }
 .video-placeholder span { max-width: 280px; }
 
+/* Compact scan progress overlay; updated only after QR batches. */
+.scan-grid-overlay {
+  position: absolute;
+  z-index: 1;
+  top: 9px;
+  left: 9px;
+  display: grid;
+  gap: 5px;
+  width: max-content;
+  padding: 7px 8px;
+  border: 1px solid rgb(150 165 180 / 25%);
+  border-radius: 9px;
+  background: rgb(13 17 23 / 86%);
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+.scan-grid-overlay[hidden] { display: none; }
+.scan-grid-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #b7c0cc;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+.scan-grid-meta strong { color: #e4e9ef; font-size: 9px; letter-spacing: .04em; }
+.scan-grid-cells { display: grid; gap: 3px; width: max-content; }
+.scan-grid-cell {
+  display: block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: #596372;
+}
+.scan-grid-cell.is-scanned { background: #b9e978; }
+
+
 .camera-controls {
   position: absolute;
   z-index: 2;

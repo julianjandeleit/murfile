@@ -658,3 +658,89 @@ body { background: #F1EFE8; }
   .page-count strong { font-size: 11px; }
 }
 
+/* Compact, continuously updated scan history beside the player. */
+.main-sidebar {
+  grid-template-rows: minmax(0, 1fr) 126px;
+}
+.scan-history-zone {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+  padding: 9px 12px;
+  overflow: hidden;
+  border: 1px solid #DADBD2;
+  border-radius: 13px;
+  background: #FAF9F5;
+}
+.scan-history-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.scan-history-heading h2 {
+  margin-top: 3px;
+  color: #242A26;
+  font-size: 12px;
+}
+.scan-history-limit {
+  color: #777C73;
+  font-size: 9px;
+}
+.scan-history-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.scan-history-item {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px 7px;
+  border: 1px solid #E5E4DC;
+  border-radius: 7px;
+  background: #F7F6F0;
+  color: #777C73;
+  font-size: 9px;
+}
+.scan-history-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.scan-history-stats {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.scan-history-result {
+  overflow-wrap: anywhere;
+  color: #555D55;
+  font-weight: 600;
+}
+.scan-history-item[data-result="success"] .scan-history-result { color: #365B4A; }
+.scan-history-item[data-result="warning"] .scan-history-result { color: #B65F4D; }
+.scan-history-empty {
+  padding: 5px 2px;
+  color: #777C73;
+  font-size: 9px;
+}
+@media (max-width: 760px) {
+  .main-sidebar { grid-template-rows: minmax(0, 1fr) 108px; }
+  .scan-history-zone { padding: 7px 9px; }
+}
+
+

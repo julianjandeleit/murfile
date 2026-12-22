@@ -128,6 +128,15 @@
               </div>
               <p id="audioStatus" class="player-status" hidden></p>
             </section>
+            <section class="scan-history-zone" aria-labelledby="scanHistoryTitle">
+              <div class="scan-history-heading">
+                <div><div class="eyebrow">LIVE SCANNING</div><h2 id="scanHistoryTitle">Recent scans</h2></div>
+                <span class="scan-history-limit">Last 10</span>
+              </div>
+              <ol id="scanHistoryList" class="scan-history-list" aria-live="polite" aria-relevant="additions">
+                <li class="scan-history-empty">No scans yet.</li>
+              </ol>
+            </section>
           </div>
         </section>
         <section class="song-history-zone" aria-labelledby="songHistoryTitle">

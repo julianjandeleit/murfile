@@ -65,6 +65,7 @@ const elements = {
   autoPlayAfterPages: $('autoPlayAfterPages'),
   scanNextSongButton: $('scanNextSongButton'),
   songHistoryList: $('songHistoryList'),
+  scanHistoryList: $('scanHistoryList'),
 };
 
 let autoStartAfterPageThresholdTriggered = false;
@@ -202,9 +203,9 @@ function startComputePressureObserver() {
 }
 
 function getPlaybackScanIntervalMs() {
-  const pressureIntervalMs = cpuPressureState === 'critical' ? 4000
-    : cpuPressureState === 'serious' ? 2500
-      : cpuPressureState === 'fair' ? 1500
+  const pressureIntervalMs = cpuPressureState === 'critical' ? 2500
+    : cpuPressureState === 'serious' ? 1500
+      : cpuPressureState === 'fair' ? 1000
         : PLAYBACK_SCAN_INTERVAL_MS;
   // At a missing-page gap there is nothing to decode, so scan at full speed.
   return dacWaitingForMore ? FRAME_INTERVAL_MS : pressureIntervalMs;
@@ -880,10 +881,78 @@ function scanLoop(timestamp) {
   animationFrameId = requestAnimationFrame(scanLoop);
 }
 
+const MAX_SCAN_HISTORY_ENTRIES = 10;
+
+function renderScanHistory(message, outcomes, durationMs, errorMessage = '') {
+  const texts = Array.isArray(message.texts) ? message.texts : [];
+  const qrCount = Number.isFinite(message.totalSymbols) ? message.totalSymbols : texts.length;
+  const pct1Count = texts.filter((text) => typeof text === 'string' && text.startsWith('PCT1:')).length;
+  const pct1Outcomes = outcomes.filter((outcome) => outcome.isPct1Frame);
+  const newPages = pct1Outcomes.filter((outcome) => outcome.kind === 'page-complete').length;
+  const completedBooks = pct1Outcomes.filter((outcome) => outcome.kind === 'book-complete').length;
+  const duplicates = pct1Outcomes.filter((outcome) =>
+    ['duplicate', 'duplicate-page', 'redundant'].includes(outcome.kind)).length;
+  const invalid = pct1Outcomes.filter((outcome) => outcome.kind === 'invalid').length;
+  const fragments = pct1Outcomes.filter((outcome) => outcome.kind === 'fragment').length;
+
+  const results = [];
+  if (completedBooks > 0) {
+    results.push('Song vollständig rekonstruiert');
+  } else if (newPages > 0) {
+    results.push(`${newPages} ${newPages === 1 ? 'neue Seite' : 'neue Seiten'} rekonstruiert`);
+  }
+  if (duplicates > 0) results.push(`${duplicates} Duplikat${duplicates === 1 ? '' : 'e'}`);
+  if (invalid > 0) results.push(`${invalid} ungültige PCT1-Frame${invalid === 1 ? '' : 's'}`);
+  if (fragments > 0) results.push(`${fragments} Fragment${fragments === 1 ? '' : 'e'} angenommen`);
+  if (errorMessage) results.push(`Scanfehler: ${errorMessage}`);
+  if (results.length === 0) {
+    results.push(qrCount === 0
+      ? 'Kein QR-Code erkannt'
+      : pct1Count === 0
+        ? 'Kein PCT1-Frame erkannt'
+        : 'Keine neue Seite rekonstruiert');
+  }
+
+  const item = document.createElement('li');
+  item.className = 'scan-history-item';
+  if (errorMessage || invalid > 0) item.dataset.result = 'warning';
+  else if (newPages > 0 || completedBooks > 0) item.dataset.result = 'success';
+  else if (duplicates > 0) item.dataset.result = 'duplicate';
+
+  const meta = document.createElement('div');
+  meta.className = 'scan-history-meta';
+  const timestamp = new Date();
+  const time = document.createElement('time');
+  time.dateTime = timestamp.toISOString();
+  time.textContent = timestamp.toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  const stats = document.createElement('span');
+  stats.className = 'scan-history-stats';
+  stats.textContent = `QR ${qrCount} · PCT1 ${pct1Count} · ${Math.round(durationMs)} ms`;
+  meta.append(time, stats);
+
+  const result = document.createElement('span');
+  result.className = 'scan-history-result';
+  result.textContent = results.join(' · ');
+  item.append(meta, result);
+
+  elements.scanHistoryList.querySelector('.scan-history-empty')?.remove();
+  elements.scanHistoryList.prepend(item);
+  while (elements.scanHistoryList.children.length > MAX_SCAN_HISTORY_ENTRIES) {
+    elements.scanHistoryList.lastElementChild.remove();
+  }
+}
+
 async function handleQrTexts(texts) {
+  const outcomes = [];
   for (const text of texts) {
     decodedQrCount += 1;
+    const isPct1Frame = typeof text === 'string' && text.startsWith('PCT1:');
     const result = await decoder.add(text);
+    outcomes.push({ kind: result.kind, isPct1Frame, message: result.message });
     if (result.kind === 'invalid') {
       lastScanError = result.message;
     } else if (result.kind === 'page-complete') {
@@ -898,6 +967,7 @@ async function handleQrTexts(texts) {
   if (playbackRequested && isSbacStatus(decoder.status)) {
     void continueDacPlayback();
   }
+  return outcomes;
 }
 
 qrWorker.addEventListener('message', (event) => {
@@ -919,18 +989,32 @@ qrWorker.addEventListener('message', (event) => {
       `${Math.round(roundTripMs)} ms total`;
     processingQrBatch = true;
     const qrBatchStartedAt = performance.now();
-    void handleQrTexts(message.texts || []).catch((error) => {
+    let scanOutcomes = [];
+    void handleQrTexts(message.texts || []).then((outcomes) => {
+      scanOutcomes = outcomes;
+    }).catch((error) => {
       elements.statusTitle.textContent = 'Soundbook processing failed';
       elements.statusDetail.textContent = error.message;
     }).finally(() => {
       processingQrBatch = false;
       const qrBatchMs = performance.now() - qrBatchStartedAt;
+      renderScanHistory(
+        message,
+        scanOutcomes,
+        (message.captureDurationMs ?? 0) + roundTripMs + qrBatchMs,
+      );
       elements.scanDiagnostics.textContent += ` · main QR batch ${Math.round(qrBatchMs)} ms`;
       recordQrTaskDuration();
       if (playbackRequested) void continueDacPlayback();
     });
   } else if (event.data?.type === 'scan-error') {
     recordQrTaskDuration();
+    renderScanHistory(
+      { totalSymbols: 0, texts: [] },
+      [],
+      performance.now() - frameSubmittedAt,
+      event.data.message,
+    );
     elements.scanDiagnostics.textContent = `Scan failed: ${event.data.message}`;
     elements.statusDetail.textContent = `QR recognition: ${event.data.message}`;
     window.dispatchEvent(new Event('soundbook-debug-error'));
@@ -1189,10 +1273,13 @@ dacWorker.addEventListener('message', (event) => {
     const pending = pendingDacDecodes.get(event.data.requestId);
     pendingDacDecodes.delete(event.data.requestId);
     dacDecodeInProgress = false;
-    if (!pending) {
+    if (!pending || pending.stale) {
       if (playbackRequested) void continueDacPlayback();
       return;
     }
+    playbackRequested = false;
+    clearTimeout(dacPumpTimer);
+    dacWaitingForMore = false;
     elements.dacStatus.textContent = `DAC decode failed: ${event.data.message}`;
     window.dispatchEvent(new Event('soundbook-debug-error'));
     updateUploadedDacUi();
@@ -1219,7 +1306,7 @@ dacWorker.addEventListener('message', (event) => {
     }
     if (!playbackRequested || pending.direct !== Boolean(uploadedDac)) return;
 
-    const pcm = new Float32Array(event.data.pcm);
+    const pcm = event.data.pcm;
     const cropStart = pending.contextFrames * pending.samplesPerFrame;
     const coreSamples = Math.min(
       pending.coreFrames * pending.samplesPerFrame,

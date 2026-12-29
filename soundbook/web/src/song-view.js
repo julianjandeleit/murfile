@@ -33,7 +33,8 @@ function show(songs) {
 toggle.addEventListener('click', () => show(app.dataset.view !== 'songs'));
 
 list.addEventListener('click', (event) => {
-  if (event.target.closest('button')) show(false);
+  const button = event.target.closest('button');
+  if (button && !button.classList.contains('song-history-remove')) show(false);
 });
 
 another.addEventListener('click', () => {

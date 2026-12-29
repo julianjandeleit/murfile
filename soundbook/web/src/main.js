@@ -12,6 +12,7 @@ import './style.css';
 import './card.css';
 import './fallback-banner.css';
 import { initCardUi } from './card-ui.js';
+import { getStoredSongs, putStoredSong, getStoredPcmChunks, putStoredPcmChunk, deleteStoredSong } from './song-history-store.js';
 
 const $ = (id) => document.getElementById(id);
 const elements = {
@@ -75,6 +76,7 @@ const elements = {
 let autoStartAfterPageThresholdTriggered = false;
 let autoPlayAfterPages = 3;
 const completedSongIds = new Set();
+const dismissedCompletedSongIds = new Set();
 const completedSongs = [];
 // Completed songs are kept as direct DAC sources (header + tokens) together with every PCM chunk
 // that was ever decoded for them, so switching songs or seeking back never decodes twice.
@@ -100,7 +102,7 @@ function renderCompletedSongHistory() {
   if (completedSongs.length === 0) {
     const empty = document.createElement('li');
     empty.className = 'muted';
-    empty.textContent = 'Completed songs will appear here during this session.';
+    empty.textContent = 'No completed songs yet.';
     elements.songHistoryList.append(empty);
     return;
   }
@@ -120,7 +122,13 @@ function renderCompletedSongHistory() {
       : `Song ${index + 1}`;
     if (entry && uploadedDac === entry) select.setAttribute('aria-current', 'true');
     select.addEventListener('click', () => selectSong(bookId));
-    item.append(number, select);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'text-button song-history-remove';
+    remove.textContent = 'Remove';
+    remove.setAttribute('aria-label', `Remove song ${index + 1} from history`);
+    remove.addEventListener('click', () => removeCompletedSong(bookId));
+    item.append(number, select, remove);
     elements.songHistoryList.append(item);
   });
 }
@@ -128,7 +136,8 @@ function renderCompletedSongHistory() {
 function recordCompletedSong(status) {
   if (!status.complete || status.codec !== 'sbac-container' ||
       typeof status.bookId !== 'string' || !status.bookId ||
-      completedSongIds.has(status.bookId)) return;
+      completedSongIds.has(status.bookId) ||
+      dismissedCompletedSongIds.has(status.bookId)) return;
 
   completedSongIds.add(status.bookId);
   completedSongs.push(status.bookId);
@@ -139,6 +148,8 @@ function recordCompletedSong(status) {
 renderCompletedSongHistory();
 
 // Permanent (not dismissible) warning while the audio decoder runs on the CPU instead of the GPU.
+void restoreCompletedSongHistory();
+
 const cpuFallbackBanner = document.createElement('div');
 cpuFallbackBanner.className = 'cpu-fallback-banner';
 cpuFallbackBanner.setAttribute('role', 'alert');
@@ -1451,8 +1462,120 @@ function createPcmStore(header, profile) {
 }
 
 function activePcmStore(header, profile) {
-  if (uploadedDac) return (uploadedDac.pcmStore ??= createPcmStore(header, profile));
-  return (livePcmStore ??= createPcmStore(header, profile));
+  if (uploadedDac) {
+    uploadedDac.pcmStore ??= createPcmStore(header, profile);
+    attachPcmStoreBookId(uploadedDac.pcmStore, uploadedDac.bookId);
+    return uploadedDac.pcmStore;
+  }
+
+  livePcmStore ??= createPcmStore(header, profile);
+  attachPcmStoreBookId(livePcmStore, decoder.status.bookId);
+  return livePcmStore;
+}
+
+function persistPcmRange(store, startFrame, frameCount) {
+  if (!store.bookId || dismissedCompletedSongIds.has(store.bookId) || frameCount < 1) return;
+
+  const sampleOffset = startFrame * store.samplesPerFrame;
+  const sampleEnd = Math.min(
+    store.samples.length,
+    sampleOffset + frameCount * store.samplesPerFrame,
+  );
+  if (sampleEnd <= sampleOffset) return;
+
+  const samples = store.samples.slice(sampleOffset, sampleEnd);
+  void putStoredPcmChunk({
+    bookId: store.bookId,
+    startFrame,
+    frameCount: Math.ceil(samples.length / store.samplesPerFrame),
+    sampleRate: store.sampleRate,
+    samplesPerFrame: store.samplesPerFrame,
+    samples,
+  }).catch((error) => {
+    console.warn('[Soundbook] Could not persist decoded audio:', error);
+  });
+}
+
+function persistExistingPcm(store) {
+  let frame = 0;
+  while (frame < store.have.length) {
+    if (!store.have[frame]) {
+      frame += 1;
+      continue;
+    }
+
+    const startFrame = frame;
+    while (frame < store.have.length && store.have[frame] &&
+           frame - startFrame < DAC_CORE_FRAMES) {
+      frame += 1;
+    }
+    persistPcmRange(store, startFrame, frame - startFrame);
+  }
+}
+
+function attachPcmStoreBookId(store, bookId) {
+  if (!store || typeof bookId !== 'string' || !bookId || store.bookId === bookId) return;
+  if (store.bookId) return;
+  store.bookId = bookId;
+  persistExistingPcm(store);
+}
+
+function restorePcmChunks(store, chunks) {
+  for (const chunk of chunks) {
+    if (chunk.sampleRate !== store.sampleRate ||
+        chunk.samplesPerFrame !== store.samplesPerFrame ||
+        !Number.isSafeInteger(chunk.startFrame) ||
+        chunk.startFrame < 0 || chunk.startFrame >= store.have.length) {
+      continue;
+    }
+
+    const samples = chunk.samples instanceof Float32Array
+      ? chunk.samples
+      : chunk.samples instanceof ArrayBuffer
+        ? new Float32Array(chunk.samples)
+        : null;
+    if (!samples || samples.length === 0) continue;
+
+    const sampleOffset = chunk.startFrame * store.samplesPerFrame;
+    const sampleCount = Math.min(samples.length, store.samples.length - sampleOffset);
+    if (sampleCount < 1) continue;
+
+    store.samples.set(samples.subarray(0, sampleCount), sampleOffset);
+    const frameCount = Math.min(
+      store.have.length - chunk.startFrame,
+      Math.ceil(sampleCount / store.samplesPerFrame),
+      Number.isSafeInteger(chunk.frameCount) ? chunk.frameCount : store.have.length,
+    );
+    if (frameCount > 0) {
+      store.have.fill(1, chunk.startFrame, chunk.startFrame + frameCount);
+    }
+  }
+}
+
+async function ensureSongPcmStore(entry) {
+  if (entry.pcmStore) return;
+
+  if (!entry.pcmRestorePromise) {
+    entry.pcmRestorePromise = (async () => {
+      const profile = resolveSbacDacProfile(entry.header);
+      const store = createPcmStore(entry.header, profile);
+      store.bookId = entry.bookId;
+
+      try {
+        const chunks = await getStoredPcmChunks(entry.bookId);
+        chunks.sort((left, right) => left.startFrame - right.startFrame);
+        restorePcmChunks(store, chunks);
+      } catch (error) {
+        console.warn('[Soundbook] Could not restore saved decoded audio:', error);
+      }
+
+      entry.pcmStore = store;
+    })().finally(() => {
+      entry.pcmRestorePromise = undefined;
+    });
+  }
+
+  await entry.pcmRestorePromise;
 }
 
 function storeDecodedPcm(pending, data) {
@@ -1471,6 +1594,11 @@ function storeDecodedPcm(pending, data) {
     pending.startFrame,
     Math.min(store.have.length, pending.startFrame + Math.ceil(coreSamples / spf)),
   );
+  persistPcmRange(
+    store,
+    pending.startFrame,
+    Math.min(store.have.length - pending.startFrame, Math.ceil(coreSamples / spf)),
+  );
 }
 
 function archiveCompletedSong(status) {
@@ -1483,6 +1611,7 @@ function archiveCompletedSong(status) {
     const tokens = unpackSoundbookDacTokens(container.payload, container);
     const profile = resolveSbacDacProfile(container);
     livePcmStore ??= createPcmStore(container, profile);
+    attachPcmStoreBookId(livePcmStore, status.bookId);
     songLibrary.set(status.bookId, {
       bookId: status.bookId,
       header: container,
@@ -1497,12 +1626,119 @@ function archiveCompletedSong(status) {
         pageCount: status.pageCount,
       },
     });
+
+    void putStoredSong({
+      bookId: status.bookId,
+      bytes: new Uint8Array(bytes).slice(),
+      completedAt: Date.now(),
+      chunkCapacity: status.chunkCapacity,
+      pageCount: status.pageCount,
+    }).catch((error) => {
+      console.warn('[Soundbook] Could not persist the completed song:', error);
+    });
   } catch (error) {
     console.warn('[Soundbook] Could not archive the completed song:', error);
   }
 }
 
-function selectSong(bookId) {
+async function restoreCompletedSongHistory() {
+  if (navigator.storage?.persist) {
+    void navigator.storage.persist().then((persistent) => {
+      if (!persistent) {
+        console.info('[Soundbook] Persistent browser storage was not granted; saved songs may be evicted.');
+      }
+    }).catch(() => {});
+  }
+
+  try {
+    const records = await getStoredSongs();
+    records.sort((left, right) => (left.completedAt ?? 0) - (right.completedAt ?? 0));
+
+    for (const record of records) {
+      if (typeof record.bookId !== 'string' || !record.bookId ||
+          completedSongIds.has(record.bookId) ||
+          !(record.bytes instanceof Uint8Array || record.bytes instanceof ArrayBuffer)) {
+        continue;
+      }
+
+      try {
+        const bytes = record.bytes instanceof Uint8Array
+          ? record.bytes
+          : new Uint8Array(record.bytes);
+        const container = parseSbacContainer(bytes);
+        validateSbacV1Profile(container);
+        const tokens = unpackSoundbookDacTokens(container.payload, container);
+        resolveSbacDacProfile(container);
+
+        const pageCount = Number.isSafeInteger(record.pageCount) ? record.pageCount : 0;
+        const chunkCapacity = Number.isSafeInteger(record.chunkCapacity)
+          ? record.chunkCapacity
+          : 0;
+
+        completedSongIds.add(record.bookId);
+        completedSongs.push(record.bookId);
+        songLibrary.set(record.bookId, {
+          bookId: record.bookId,
+          header: container,
+          tokens,
+          fileName: record.bookId,
+          navStatus: {
+            format: 'CSA',
+            codec: 'sbac-container',
+            chunkCapacity,
+            contiguousPageCount: pageCount,
+            pageCount,
+          },
+        });
+      } catch (error) {
+        console.warn(`[Soundbook] Could not restore saved song ${record.bookId}:`, error);
+        void deleteStoredSong(record.bookId).catch(() => {});
+      }
+    }
+
+    renderCompletedSongHistory();
+  } catch (error) {
+    console.warn('[Soundbook] Could not restore completed song history:', error);
+  }
+}
+
+function removeCompletedSong(bookId) {
+  const entry = songLibrary.get(bookId);
+  dismissedCompletedSongIds.add(bookId);
+
+  if (entry && uploadedDac === entry) {
+    playbackRequested = false;
+    clearTimeout(dacPumpTimer);
+    for (const source of dacSources) {
+      try {
+        source.stop();
+      } catch {}
+    }
+    dacSources.clear();
+    for (const pendingDecode of pendingDacDecodes.values()) pendingDecode.stale = true;
+    uploadedDac = undefined;
+    dacNextFrame = 0;
+    dacFrameTotal = 0;
+    dacFinished = false;
+    dacWaitingForMore = false;
+    dacScheduledUntil = dacAudioContext?.currentTime ?? 0;
+    if (dacAudioContext?.state === 'running') void dacAudioContext.suspend();
+  }
+
+  completedSongIds.delete(bookId);
+  const index = completedSongs.indexOf(bookId);
+  if (index >= 0) completedSongs.splice(index, 1);
+  songLibrary.delete(bookId);
+
+  void deleteStoredSong(bookId).catch((error) => {
+    console.warn('[Soundbook] Could not remove saved song:', error);
+  });
+
+  renderCompletedSongHistory();
+  renderStatus();
+}
+
+async function selectSong(bookId) {
   const entry = songLibrary.get(bookId);
   if (!entry) return;
   if (uploadedDac === entry) {
@@ -1527,6 +1763,15 @@ function selectSong(bookId) {
   dacWaitingForMore = false;
 
   renderCompletedSongHistory();
+  updateUploadedDacUi();
+  updatePlaybackUi(decoder.status);
+
+  if (!entry.pcmStore) {
+    elements.dacStatus.textContent = 'Restoring previously decoded audio…';
+    await ensureSongPcmStore(entry);
+  }
+  if (uploadedDac !== entry) return;
+
   updateUploadedDacUi();
   updatePlaybackUi(decoder.status);
   void toggleDacPlayback(true);
@@ -1656,6 +1901,7 @@ elements.cameraSelect.addEventListener('change', () => {
 });
 function resetCurrentSong() {
   decoder.reset();
+  dismissedCompletedSongIds.clear();
   uploadedDac = undefined;
   decodedQrCount = 0;
   lastScanError = '';

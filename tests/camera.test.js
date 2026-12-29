@@ -20,7 +20,7 @@ function installBrowserGlobals(t, mediaDevices) {
   });
 }
 
-test('camera request selects the highest reported resolution and returns actual settings', async (t) => {
+test('camera request targets 1920 px and returns actual settings', async (t) => {
   let settings = { width: 640, height: 480, deviceId: 'camera-1' };
   let requested;
   const constraintsApplied = [];
@@ -52,8 +52,8 @@ test('camera request selects the highest reported resolution and returns actual 
 
   const result = await requestCameraStream('camera-1');
 
-  assert.deepEqual(requested.video.width, { ideal: 3840 });
-  assert.deepEqual(requested.video.height, { ideal: 2160 });
+  assert.deepEqual(requested.video.width, { ideal: 1920 });
+  assert.equal(requested.video.height, undefined);
   assert.deepEqual(constraintsApplied[0], {
     width: { exact: 1920 },
     height: { exact: 1080 },

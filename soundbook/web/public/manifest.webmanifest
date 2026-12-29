@@ -2,14 +2,14 @@
   "name": "Soundbook Reader",
   "short_name": "Soundbook Reader",
   "description": "Scan and reconstruct offline Soundbook QR pages locally.",
-  "start_url": "/",
-  "scope": "/",
+  "start_url": "/murfile/soundbook/",
+  "scope": "/murfile/soundbook/",
   "display": "standalone",
   "background_color": "#101216",
   "theme_color": "#101216",
   "icons": [
     {
-      "src": "/icon.svg?v=20261215T151243Z",
+      "src": "/murfile/soundbook/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"

@@ -1,15 +1,16 @@
-const WASM_PREFIX = "/wasm/onnxruntime-web-1.31.1/";
+const APP_BASE_PATH = "/murfile/soundbook/";
+const WASM_PREFIX = `${APP_BASE_PATH}wasm/onnxruntime-web-1.31.1/`;
 const GITHUB_RAW_BASE =
   "https://raw.githubusercontent.com/julianjandeleit/murfile/main/soundbook/wasm/onnxruntime-web-1.31.1/";
 
 const NEXTCLOUD_BASE = "https://cloud.majahome.ddnss.de/";
-const MODEL_PREFIX = "/models/";
+const MODEL_PREFIX = `${APP_BASE_PATH}models/`;
 
 const CACHE_TTL = 31_536_000;
 const MODEL_BROWSER_CACHE_TTL = 300;
 const MODEL_CACHE_TAG = "soundbook-dac-models";
 const WASM_CACHE_TAG = "soundbook-ort-wasm";
-const CACHE_PURGE_PATH = "/_internal/purge-model-cache";
+const CACHE_PURGE_PATH = `${APP_BASE_PATH}_internal/purge-model-cache`;
 
 const WASM_FILES = new Set([
   "ort-wasm-simd-threaded.wasm",
@@ -225,6 +226,10 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
+    if (url.pathname === "/" || url.pathname === APP_BASE_PATH.slice(0, -1)) {
+      return Response.redirect(new URL(APP_BASE_PATH, url), 308);
+    }
+
     if (url.pathname === CACHE_PURGE_PATH) {
       return handleModelCachePurge(request, env, ctx);
     }
@@ -254,13 +259,18 @@ export default {
       return serveModel(request, env, filename);
     }
 
-    const assetResponse = await env.ASSETS.fetch(request);
+    const assetPath = url.pathname.startsWith(APP_BASE_PATH)
+      ? `/${url.pathname.slice(APP_BASE_PATH.length)}`
+      : url.pathname;
+    const assetUrl = new URL(request.url);
+    assetUrl.pathname = assetPath;
+    const assetResponse = await env.ASSETS.fetch(new Request(assetUrl, request));
     const isMutableAppEntry =
-      url.pathname === "/" ||
-      url.pathname.endsWith(".html") ||
-      url.pathname === "/sw.js" ||
-      url.pathname === "/manifest.webmanifest" ||
-      url.pathname === "/icon.svg";
+      assetPath === "/" ||
+      assetPath.endsWith(".html") ||
+      assetPath === "/sw.js" ||
+      assetPath === "/manifest.webmanifest" ||
+      assetPath === "/icon.svg";
 
     if (!isMutableAppEntry || !assetResponse.ok) return assetResponse;
 

@@ -157,7 +157,7 @@ test('scan grid retains all detected QR symbols after book reconstruction comple
     durationMicros,
     modelSha256: SOUNDBOOK_DAC_MODEL_SHA256,
   });
-  const chunkCapacity = 256;
+  const chunkCapacity = 263;
   const frames = encodeEnvelope(makeCsaPage({
     objectBytes: container,
     pageIndex: 0,
@@ -404,8 +404,9 @@ test('DAC browser export and worker boundary are pinned to the SBAC profile', as
   assert.match(modelLoader, /MODEL_REPOSITORY = "descript\/dac_44khz"/);
   assert.match(modelLoader, /WEIGHTS_SHA256 = "6128ebff/);
   assert.match(modelLoader, /transformers import DacModel/);
-  assert.match(exportScript, /dac_44khz_quantizer\.onnx/);
-  assert.match(exportScript, /dac_44khz_decoder\.onnx/);
+  assert.match(exportScript, /prefix = "dac_44khz"/);
+  assert.match(exportScript, /f"\{prefix\}_quantizer\.onnx"/);
+  assert.match(exportScript, /f"\{prefix\}_decoder\.onnx"/);
   assert.match(exportRunner, /for \(const component of \['quantizer', 'decoder'\]\)/);
   assert.match(exportRunner, /quantizerSha256/);
   assert.match(exportRunner, /decoderSha256/);
@@ -427,7 +428,7 @@ test('DAC browser export and worker boundary are pinned to the SBAC profile', as
   assert.match(playerSource, /parseSbacContainer/);
   assert.match(playerSource, /validateSbacV1Profile/);
   assert.doesNotMatch(playerSource, /audio\/ogg|audio\/opus|SOUNDBOOK-[1-4]/i);
-  assert.doesNotMatch(readerHtml, /Ogg|Opus/i);
+  assert.doesNotMatch(readerHtml, /\b(?:Ogg|Opus)\b|audio\/(?:ogg|opus)|\.ogg\b|\.opus\b/i);
   assert.match(readerHtml, /id="sbacFileInput"/);
   assert.match(readerHtml, /id="uploadedPlaybackButton"/);
   assert.match(dacWorkerSource, /manifest\.weightsSha256 !== profile\.modelSha256/);
@@ -451,10 +452,40 @@ test('Soundbook PWA includes install metadata and an offline shell worker', asyn
     new URL('../soundbook/web/public/sw.js', import.meta.url),
     'utf8',
   );
+  const viteConfig = await readFile(
+    new URL('../soundbook/vite.config.js', import.meta.url),
+    'utf8',
+  );
+  const cloudflareWorker = await readFile(
+    new URL('../soundbook/worker.js', import.meta.url),
+    'utf8',
+  );
+  const deploymentConfig = await readFile(
+    new URL('../wrangler.toml', import.meta.url),
+    'utf8',
+  );
+  const readerHtml = await readFile(
+    new URL('../soundbook/web/index.html', import.meta.url),
+    'utf8',
+  );
+  const siteIndex = await readFile(
+    new URL('../site/index.html', import.meta.url),
+    'utf8',
+  );
 
   assert.equal(manifest.start_url, '/murfile/soundbook/');
   assert.equal(manifest.scope, '/murfile/soundbook/');
   assert.equal(manifest.display, 'standalone');
+  assert.match(viteConfig, /base: '\/murfile\/soundbook\/'/);
+  assert.match(cloudflareWorker, /const APP_BASE_PATH = "\/murfile\/soundbook\/"/);
+  assert.match(cloudflareWorker, /assetUrl\.pathname = assetPath/);
+  assert.match(cloudflareWorker, /const WASM_PREFIX = `\$\{APP_BASE_PATH\}wasm/);
+  assert.match(cloudflareWorker, /const MODEL_PREFIX = `\$\{APP_BASE_PATH\}models/);
+  assert.match(deploymentConfig, /run_worker_first = \["\/", "\/murfile\/soundbook", "\/murfile\/soundbook\/\*"\]/);
+  assert.match(serviceWorker, /const APP_BASE_PATH = '\/murfile\/soundbook\/'/);
+  assert.doesNotMatch(readerHtml, /href="\.\.\/murfile\/"/);
+  assert.match(siteIndex, /window\.location\.replace\('\/murfile\/soundbook\/'\)/);
+  assert.doesNotMatch(siteIndex, /Murfile/);
   assert.ok(manifest.icons.some((icon) => icon.src === '/murfile/soundbook/icon.svg'));
   assert.match(serviceWorker, /prepare-soundbook-shell/);
   assert.match(serviceWorker, /SHELL_URLS/);

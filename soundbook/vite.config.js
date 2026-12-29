@@ -9,7 +9,7 @@ const projectRoot = resolve(soundbookRoot, '..');
 export default defineConfig({
   plugins: [basicSsl()],
   root: resolve(soundbookRoot, 'web'),
-  base: '/',
+  base: '/murfile/soundbook/',
   worker: {
     format: 'es',
   },

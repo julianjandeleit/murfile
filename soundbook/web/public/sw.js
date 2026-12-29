@@ -1,9 +1,11 @@
-const CACHE_NAME = 'soundbook-shell-20261215T151243Z';
+const APP_BASE_PATH = '/murfile/soundbook/';
+const CACHE_NAME = 'soundbook-shell-v2';
 const MODEL_CACHE_NAME = 'soundbook-models-v1';
 const SHELL_URLS = [
-  '/',
-  '/manifest.webmanifest?v=20261215T151243Z',
-  '/icon.svg?v=20261215T151243Z',
+  APP_BASE_PATH,
+  `${APP_BASE_PATH}manifest.webmanifest?v=20261215T151243Z`,
+  `${APP_BASE_PATH}icon.svg?v=20261215T151243Z`,
+  `${APP_BASE_PATH}icon.svg`,
 ];
 
 function isHtmlWasmResponse(url, response) {
@@ -54,7 +56,7 @@ self.addEventListener('message', (event) => {
         .filter((url) => {
           const parsed = new URL(url, self.location.origin);
           return parsed.origin === self.location.origin &&
-            !parsed.pathname.startsWith('/models/');
+            !parsed.pathname.startsWith(`${APP_BASE_PATH}models/`);
         })
         .map(async (url) => {
           const request = new Request(url, { cache: 'reload' });
@@ -82,7 +84,7 @@ self.addEventListener('fetch', (event) => {
   // are served cache-first: a cached copy is reused unless it is an HTML error page. Bump
   // CACHE_NAME when the ORT version or the Worker's response headers change. (Previously every
   // load bypassed all caches with cache: 'reload' and re-downloaded the ~30 MB WASM.)
-  if (url.pathname.startsWith('/models/')) {
+  if (url.pathname.startsWith(`${APP_BASE_PATH}models/`)) {
     let finishCacheWrite;
     const cacheWriteLifetime = new Promise((resolve) => {
       finishCacheWrite = resolve;
@@ -127,7 +129,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (url.pathname.startsWith('/wasm/')) {
+  if (url.pathname.startsWith(`${APP_BASE_PATH}wasm/`)) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
         try {
@@ -161,7 +163,7 @@ self.addEventListener('fetch', (event) => {
       }).catch(async () => {
         const cache = await caches.open(CACHE_NAME);
         return (await cache.match(event.request)) ||
-          (await cache.match('/')) ||
+          (await cache.match(APP_BASE_PATH)) ||
           Response.error();
       }),
     );
@@ -175,7 +177,7 @@ self.addEventListener('fetch', (event) => {
       return fetch(event.request).then(async (response) => {
         if (response.ok &&
             url.pathname.startsWith('/') &&
-            url.pathname !== '/sw.js' &&
+            url.pathname !== `${APP_BASE_PATH}sw.js` &&
             !isHtmlWasmResponse(url, response)) {
           const copy = response.clone();
           await caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
@@ -183,7 +185,7 @@ self.addEventListener('fetch', (event) => {
         return response;
       }).catch(() => {
         if (event.request.mode === 'navigate') {
-          return caches.match('/');
+          return caches.match(APP_BASE_PATH);
         }
         return Response.error();
       });

@@ -16,6 +16,7 @@ import './scanner-guidance.css';
 import { initCardUi } from './card-ui.js';
 import { getStoredSongs, putStoredSong, getStoredPcmChunks, putStoredPcmChunk, deleteStoredSong } from './song-history-store.js';
 
+const APP_BASE_PATH = '/murfile/soundbook/';
 const $ = (id) => document.getElementById(id);
 const elements = {
   video: $('video'),
@@ -2074,7 +2075,7 @@ elements.dacPrepareButton.addEventListener('click', () => {
    );
    dacWorker.postMessage({
      type: 'prepare',
-     baseUrl: '/models/',
+     baseUrl: `${APP_BASE_PATH}models/`,
      profileId: profile.id,
      decoderVariant: elements.dacDecoderModel.value,
      gpuGraphOptimization: new URLSearchParams(location.search).get('gpuopt') || 'all',
@@ -2117,7 +2118,7 @@ async function getCachedModelResponse(url) {
 async function selectBootDecoderVariant() {
   elements.bootPrepareButton.textContent = 'Download and prepare decoder';
   const defaultVariant = 'fp16-mixed';
-  const manifestResponse = await getCachedModelResponse('/models/dac_16k_manifest.json');
+  const manifestResponse = await getCachedModelResponse(`${APP_BASE_PATH}models/dac_16k_manifest.json`);
   if (!manifestResponse) {
     elements.bootNote.textContent =
       'Required model files are not cached. They will be downloaded only after you start preparation.';
@@ -2139,7 +2140,7 @@ async function selectBootDecoderVariant() {
   if (previousVariant === 'fp32' &&
       typeof manifest.decoderFile === 'string' &&
       /^[0-9a-f]{64}$/i.test(manifest.decoderSha256 ?? '')) {
-    const fp32Url = `/models/${manifest.decoderFile}?sha256=${manifest.decoderSha256}`;
+    const fp32Url = `${APP_BASE_PATH}models/${manifest.decoderFile}?sha256=${manifest.decoderSha256}`;
     if (await getCachedModelResponse(fp32Url)) {
       elements.bootNote.textContent =
         'Your previously successful 16 kHz FP32 decoder is cached. Preparation starts when you press the button.';
@@ -2151,13 +2152,13 @@ async function selectBootDecoderVariant() {
   const quantizerCached = typeof manifest.quantizerFile === 'string' &&
     /^[0-9a-f]{64}$/i.test(manifest.quantizerSha256 ?? '')
     ? Boolean(await getCachedModelResponse(
-      `/models/${manifest.quantizerFile}?sha256=${manifest.quantizerSha256}`,
+      `${APP_BASE_PATH}models/${manifest.quantizerFile}?sha256=${manifest.quantizerSha256}`,
     ))
     : false;
   const fp16Cached = typeof manifest.decoderFp16File === 'string' &&
     /^[0-9a-f]{64}$/i.test(manifest.decoderFp16Sha256 ?? '')
     ? Boolean(await getCachedModelResponse(
-      `/models/${manifest.decoderFp16File}?sha256=${manifest.decoderFp16Sha256}`,
+      `${APP_BASE_PATH}models/${manifest.decoderFp16File}?sha256=${manifest.decoderFp16Sha256}`,
     ))
     : false;
 
@@ -2184,7 +2185,10 @@ void startBootPreparation().catch((error) => {
 });
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+  navigator.serviceWorker.register(`${APP_BASE_PATH}sw.js`, {
+      scope: APP_BASE_PATH,
+      updateViaCache: 'none',
+    })
     .then((registration) => {
       void registration.update().catch((error) => {
         console.warn('[Soundbook] Service worker update check failed:', error);

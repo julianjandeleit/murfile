@@ -1,5 +1,7 @@
 import { resolveSbacDacProfile } from '../../../../src/sbac-format.js';
 
+const APP_BASE_PATH = '/murfile/soundbook/';
+
 let ort;
 
 let quantizerSession;
@@ -126,7 +128,7 @@ async function loadOrtRuntime(useWebGpu) {
   ort.env.wasm.numThreads = wasmThreadCount;
 
   const runtimeBase = new URL(
-    '/wasm/onnxruntime-web-1.31.1/',
+    `${APP_BASE_PATH}wasm/onnxruntime-web-1.31.1/`,
     self.location.origin,
   );
   const runtimeFiles = useWebGpu

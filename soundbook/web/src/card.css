@@ -696,6 +696,86 @@ body { background: #F1EFE8; }
   .page-count strong { font-size: 11px; }
 }
 
+/* Make the next required page immediately noticeable. */
+.next-page-inline {
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid #C9D4C9;
+  border-radius: 9px;
+  background: #E8EEE6;
+}
+.next-page-inline .eyebrow {
+  color: #526B57;
+  font-size: 9px;
+  font-weight: 850;
+}
+.next-page-inline strong {
+  color: #244F38;
+  font-size: 20px;
+  font-weight: 850;
+  letter-spacing: .025em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Scanning tips popover. */
+.scan-tips {
+  position: absolute;
+  z-index: 4;
+  top: 43px;
+  right: 9px;
+}
+.scan-tips summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 31px;
+  padding: 0 11px;
+  border: 1px solid #DADBD2;
+  border-radius: 8px;
+  background: rgb(250 249 245 / 94%);
+  color: #365B4A;
+  font-size: 10px;
+  font-weight: 750;
+  cursor: pointer;
+  list-style: none;
+  box-shadow: 0 2px 8px rgb(36 42 38 / 10%);
+}
+.scan-tips summary::-webkit-details-marker { display: none; }
+.scan-tips summary::marker { content: ''; }
+.scan-tips[open] summary {
+  color: #FAF9F5;
+  background: #365B4A;
+}
+.scan-tips-content {
+  position: absolute;
+  top: calc(100% + 7px);
+  right: 0;
+  display: grid;
+  gap: 10px;
+  width: min(330px, calc(100vw - 48px));
+  padding: 14px;
+  border: 1px solid #DADBD2;
+  border-radius: 11px;
+  background: #FAF9F5;
+  color: #424A42;
+  box-shadow: 0 10px 30px rgb(36 42 38 / 20%);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.scan-tips-content p { margin: 0; }
+
+@media (max-width: 760px) {
+  .next-page-inline {
+    gap: 5px;
+    padding: 3px 7px;
+  }
+  .next-page-inline .eyebrow { font-size: 7px; }
+  .next-page-inline strong { font-size: 16px; }
+  .scan-tips { top: 34px; right: 6px; }
+  .scan-tips summary { min-height: 28px; padding: 0 9px; font-size: 9px; }
+  .scan-tips-content { gap: 8px; padding: 11px; font-size: 10px; }
+}
+
 /* Compact, continuously updated scan history beside the player. */
 .main-sidebar {
   grid-template-rows: minmax(0, 1fr) 126px;

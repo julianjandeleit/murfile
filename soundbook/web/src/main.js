@@ -11,6 +11,8 @@ import { DEFAULT_SCAN_WIDTH } from '../../../src/browser/adaptive-scan-resolutio
 import './style.css';
 import './card.css';
 import './fallback-banner.css';
+import './scanner-guidance.css';
+import './scanner-guidance.css';
 import { initCardUi } from './card-ui.js';
 import { getStoredSongs, putStoredSong, getStoredPcmChunks, putStoredPcmChunk, deleteStoredSong } from './song-history-store.js';
 

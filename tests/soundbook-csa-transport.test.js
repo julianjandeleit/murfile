@@ -145,6 +145,50 @@ test('SoundbookDecoder verifies and reconstructs a SBAC container from PCT1 page
   assert.equal(decoder.status.codec, 'sbac-container');
 });
 
+test('scan grid retains all detected QR symbols after book reconstruction completes', async () => {
+  const durationMicros = 40_000;
+  const container = createSbacContainer({
+    tokens: new Uint16Array([0, 1, 1023, 682, 42, 512]),
+    frameCount: 2,
+    codebookCount: 3,
+    bitsPerToken: 10,
+    sampleRate: 16_000,
+    frameRate: 50,
+    durationMicros,
+    modelSha256: SOUNDBOOK_DAC_MODEL_SHA256,
+  });
+  const chunkCapacity = 256;
+  const frames = encodeEnvelope(makeCsaPage({
+    objectBytes: container,
+    pageIndex: 0,
+    chunkCapacity,
+    bookId: '2123456789abcdef0123456789abcdef',
+    durationMicros,
+  }));
+  const decoder = new SoundbookDecoder();
+
+  for (const frame of frames) {
+    const result = await decoder.add(frame);
+    assert.notEqual(result.kind, 'invalid', result.message);
+  }
+
+  assert.equal(decoder.complete, true);
+  assert.equal(decoder.scanGrid.pageIndex, 0);
+  assert.equal(decoder.scanGrid.receivedSymbolIds.length, frames.length);
+  assert.equal(new Set(decoder.scanGrid.receivedSymbolIds).size, frames.length);
+
+  const completedGrid = decoder.scanGrid;
+  const unrelatedFrames = encodeEnvelope(makeCsaPage({
+    objectBytes: container,
+    pageIndex: 0,
+    chunkCapacity,
+    bookId: '3123456789abcdef0123456789abcdef',
+    durationMicros,
+  }));
+  await decoder.add(unrelatedFrames[0]);
+  assert.deepEqual(decoder.scanGrid, completedGrid);
+});
+
 test('SoundbookDecoder exposes only complete contiguous DAC token frames', async () => {
   const tokens = new Uint16Array(Array.from({ length: 24 * 9 }, (_, index) => index % 1024));
   const container = createSbacContainer({

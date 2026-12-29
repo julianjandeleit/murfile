@@ -1,0 +1,138 @@
+.scanner-zone {
+  position: relative;
+}
+
+/* The next page to scan should be immediately recognizable. */
+.scanner-heading-meta .next-page-inline {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 34px;
+  padding: 4px 11px;
+  border: 1px solid #B9CDBB;
+  border-radius: 9px;
+  background: #E5EEE4;
+}
+
+.scanner-heading-meta .next-page-inline .eyebrow {
+  color: #42634A;
+  font-size: 10px;
+  font-weight: 850;
+  letter-spacing: .07em;
+}
+
+.scanner-heading-meta .next-page-inline strong {
+  color: #214D32;
+  font-size: 21px;
+  font-weight: 850;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Compact Tips control; the instructions open only when requested. */
+.scan-tips {
+  position: absolute;
+  z-index: 4;
+  top: 44px;
+  right: 9px;
+}
+
+.scan-tips summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid #C9D5C9;
+  border-radius: 9px;
+  background: rgb(250 249 245 / 96%);
+  color: #365B4A;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+  list-style: none;
+  box-shadow: 0 2px 8px rgb(36 42 38 / 12%);
+}
+
+.scan-tips summary::-webkit-details-marker {
+  display: none;
+}
+
+.scan-tips[open] summary {
+  color: #FAF9F5;
+  background: #365B4A;
+}
+
+.scan-tips-content {
+  position: absolute;
+  top: calc(100% + 7px);
+  right: 0;
+  display: grid;
+  gap: 10px;
+  width: min(330px, calc(100vw - 40px));
+  padding: 14px;
+  border: 1px solid #DADBD2;
+  border-radius: 11px;
+  background: #FAF9F5;
+  color: #424A42;
+  box-shadow: 0 10px 30px rgb(36 42 38 / 20%);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.scan-tips-content p {
+  margin: 0;
+}
+
+@media (max-width: 760px) {
+  .scanner-zone {
+    grid-template-rows: 38px minmax(0, 1fr) auto;
+  }
+
+  .scanner-heading-meta .next-page-inline {
+    min-height: 32px;
+    gap: 6px;
+    padding: 3px 8px;
+  }
+
+  .scanner-heading-meta .next-page-inline .eyebrow {
+    font-size: 8px;
+  }
+
+  .scanner-heading-meta .next-page-inline strong {
+    font-size: 18px;
+  }
+
+  .scan-tips {
+    top: 43px;
+    right: 7px;
+  }
+
+  .scan-tips summary {
+    min-height: 29px;
+    padding: 0 10px;
+    font-size: 10px;
+  }
+
+  .scan-tips-content {
+    gap: 8px;
+    padding: 12px;
+    font-size: 10px;
+  }
+}
+
+@media (max-width: 420px) {
+  .scanner-heading-meta .next-page-inline {
+    gap: 5px;
+    padding-right: 7px;
+    padding-left: 7px;
+  }
+
+  .scanner-heading-meta .next-page-inline .eyebrow {
+    font-size: 7px;
+  }
+
+  .scanner-heading-meta .next-page-inline strong {
+    font-size: 17px;
+  }
+}

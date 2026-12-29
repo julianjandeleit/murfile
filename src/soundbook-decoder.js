@@ -43,6 +43,7 @@ export class SoundbookDecoder {
   #audioBytes;
   #dacHeader;
   #latestScanGrid;
+  #scanGrids = new Map();
 
   constructor() {
     this.reset();
@@ -55,6 +56,7 @@ export class SoundbookDecoder {
     this.#seenFrames.clear();
     this.#pages.clear();
     this.#latestScanGrid = undefined;
+    this.#scanGrids.clear();
     this.#bookMetadata = undefined;
     this.#audioBytes = undefined;
     this.#dacHeader = undefined;
@@ -290,17 +292,38 @@ export class SoundbookDecoder {
       this.invalidFrames += 1;
       return { kind: 'invalid', message: 'Soundbook requires an PCT1 frame.', status: this.status };
     }
-    if (this.complete) return { kind: 'book-complete', audioBytes: this.result, status: this.status };
-
     try {
       const frame = parsePctFrame(text);
       const transferId = frame.transferId;
+      // A completed book can still have additional QR symbols in the current camera batch.
+      // Accept remaining symbols from already reconstructed transfers so the grid reaches its
+      // actual detected count, without starting unrelated transfers after book completion.
+      if (this.complete && !this.#completedTransfers.has(transferId)) {
+        return { kind: 'book-complete', audioBytes: this.result, status: this.status };
+      }
+      let scanGrid = this.#scanGrids.get(transferId);
+      if (!scanGrid) {
+        scanGrid = {
+          pageIndex: null,
+          sourceSymbols: frame.sourceSymbols,
+          repairSymbols: frame.repairSymbols,
+          receivedSymbolIds: new Set(),
+        };
+        this.#scanGrids.set(transferId, scanGrid);
+      }
+
+      // Always select the grid belonging to the QR currently being seen. Its Set
+      // retains symbols from earlier camera frames and even completed scan sessions.
+      this.#latestScanGrid = scanGrid;
+
       if (this.#seenFrames.has(text)) {
         this.duplicatesIgnored += 1;
         return { kind: 'duplicate', status: this.status };
       }
       this.#seenFrames.add(text);
+
       if (this.#completedTransfers.has(transferId)) {
+        scanGrid.receivedSymbolIds.add(frame.encodingSymbolId);
         this.redundantFragments += 1;
         return { kind: 'redundant', status: this.status };
       }
@@ -309,26 +332,23 @@ export class SoundbookDecoder {
       if (!session) {
         session = {
           decoder: new FileDecoder(),
-          scanGrid: {
-            pageIndex: null,
-            sourceSymbols: frame.sourceSymbols,
-            repairSymbols: frame.repairSymbols,
-            receivedSymbolIds: new Set(),
-          },
+          scanGrid,
         };
         this.#sessions.set(transferId, session);
       }
+
       const result = session.decoder.add(text);
       if (result.kind === 'invalid') {
         this.invalidFrames += 1;
         return { kind: 'invalid', message: result.message, status: this.status };
       }
+
+      session.scanGrid.receivedSymbolIds.add(frame.encodingSymbolId);
       if (result.kind === 'duplicate' || result.kind === 'redundant') {
         this.redundantFragments += 1;
         return { kind: 'redundant', status: this.status };
       }
-      session.scanGrid.receivedSymbolIds.add(frame.encodingSymbolId);
-      this.#latestScanGrid = session.scanGrid;
+
       this.fragmentsReceived += 1;
       if (!session.decoder.complete) return { kind: 'fragment', status: this.status };
 

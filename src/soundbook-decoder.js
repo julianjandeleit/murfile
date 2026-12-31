@@ -70,6 +70,10 @@ export class SoundbookDecoder {
     return this.#audioBytes !== undefined;
   }
 
+  beginBatch() {
+    for (const grid of this.#scanGrids.values()) grid.currentSymbolIds?.clear();
+  }
+
   // Read only by the UI after a completed QR batch, never in the camera-frame loop.
   get scanGrid() {
     const grid = this.#latestScanGrid;
@@ -79,6 +83,7 @@ export class SoundbookDecoder {
       sourceSymbols: grid.sourceSymbols,
       repairSymbols: grid.repairSymbols,
       receivedSymbolIds: [...grid.receivedSymbolIds],
+      currentSymbolIds: [...(grid.currentSymbolIds ?? [])],
     };
   }
 
@@ -315,6 +320,7 @@ export class SoundbookDecoder {
       // Always select the grid belonging to the QR currently being seen. Its Set
       // retains symbols from earlier camera frames and even completed scan sessions.
       this.#latestScanGrid = scanGrid;
+      (scanGrid.currentSymbolIds ??= new Set()).add(frame.encodingSymbolId);
 
       if (this.#seenFrames.has(text)) {
         this.duplicatesIgnored += 1;

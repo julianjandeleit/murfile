@@ -90,10 +90,10 @@ const decoder = new SoundbookDecoder();
 
 function readAutoPlayAfterPages() {
   try {
-    const value = Number(localStorage.getItem('soundbook-auto-play-after-pages'));
-    return [1, 2, 3, 4, 5].includes(value) ? value : 3;
+    const value = Number(localStorage.getItem('soundbook-auto-play-after-decoded-pages'));
+    return Number.isInteger(value) && value >= 1 && value <= 10 ? value : 5;
   } catch {
-    return 3;
+    return 5;
   }
 }
 
@@ -624,6 +624,20 @@ function seekToPageBoundary(direction) {
   if (resumePlayback) void continueDacPlayback();
 }
 
+function isPageDecoded(index, status) {
+  const store = uploadedDac ? uploadedDac.pcmStore : livePcmStore;
+  const data = getPageBoundaryData(status);
+  if (!store || !data || index >= data.pageLimit) return false;
+  const start = getPageBoundaryFrame(index, status, data);
+  const end = index + 1 >= status.pageCount
+    ? data.header.frameCount
+    : getPageBoundaryFrame(index + 1, status, data);
+  for (let frame = start; frame < end; frame += 1) {
+    if (!store.have[frame]) return false;
+  }
+  return true;
+}
+
 function renderAudioTimeline(status) {
   const pageCount = Number.isInteger(status.pageCount) ? status.pageCount : null;
   const missingPages = Array.isArray(status.missingPages) ? status.missingPages : [];
@@ -641,7 +655,9 @@ function renderAudioTimeline(status) {
       const received = !missingPageSet.has(index);
       const segment = document.createElement('span');
       segment.className = `timeline-segment${received ? ' is-received' : ' is-missing'}`;
-      segment.title = `Page ${index + 1}: ${received ? 'received' : 'missing'}`;
+      const decoded = received && isPageDecoded(index, status);
+      if (received) segment.style.background = decoded ? '#3F6B4D' : '#A9D3B0';
+      segment.title = `Page ${index + 1}: ${decoded ? 'decoded' : received ? 'scanned' : 'missing'}`;
       segment.setAttribute('aria-hidden', 'true');
       elements.timelineSegments.append(segment);
     }
@@ -677,6 +693,24 @@ function renderScanGrid(scanGrid) {
   if (!Number.isSafeInteger(symbolCount) || symbolCount < 1 ||
       !Array.isArray(scanGrid.receivedSymbolIds)) return;
 
+  if (Number.isInteger(scanGrid.pageIndex)) {
+    const square = document.createElement('span');
+    const cols = Math.ceil(Math.sqrt(symbolCount));
+    const rowCount = Math.ceil(symbolCount / cols);
+    square.style.cssText = `display:grid;place-items:center;width:${cols * 11 - 3}px;height:${rowCount * 11 - 3}px;background:#A9D3B0;border-radius:2px;color:#1F3D2B`;
+    square.innerHTML = '<svg viewBox="0 0 24 24" width="60%" height="60%" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg>';
+    const label = document.createElement('span');
+    label.textContent = 'Page scanned, continue';
+    label.style.cssText = 'color:#e4e9ef;font-size:9px';
+    elements.scanGridCells.style.gridTemplateColumns = 'auto';
+    elements.scanGridCells.replaceChildren(square, label);
+    elements.scanGridCells.setAttribute('aria-label', 'Page scanned, continue');
+    elements.scanGridPage.textContent = `PAGE ${String(scanGrid.pageIndex + 1).padStart(2, '0')}`;
+    elements.scanGridCount.textContent = '';
+    elements.scanGridOverlay.hidden = false;
+    return;
+  }
+
   // Reproduce the encoder's row-major interleaving of repair symbols.
   const repairPositions = new Set(
     Array.from(
@@ -699,6 +733,8 @@ function renderScanGrid(scanGrid) {
     const cell = document.createElement('span');
     cell.className = `scan-grid-cell${scanned ? ' is-scanned' : ''}`;
     cell.setAttribute('aria-hidden', 'true');
+    if (scanned) cell.style.background = '#22c55e';
+    if (scanGrid.currentSymbolIds?.includes(symbolId)) cell.style.outline = '2px solid #1e3a8a';
     cells.append(cell);
   }
 
@@ -1015,6 +1051,7 @@ function renderScanHistory(message, outcomes, durationMs, errorMessage = '') {
 
 async function handleQrTexts(texts) {
   const outcomes = [];
+  decoder.beginBatch();
   for (const text of texts) {
     decodedQrCount += 1;
     const isPct1Frame = typeof text === 'string' && text.startsWith('PCT1:');
@@ -1376,6 +1413,7 @@ dacWorker.addEventListener('message', (event) => {
     storeDecodedPcm(pending, event.data);
     const seconds = pending.coreFrames * pending.samplesPerFrame / pending.sampleRate;
     elements.dacStatus.textContent = `DAC decoder: ${(seconds * 1000 / event.data.decodeMs).toFixed(2)}× real time (${pending.coreFrames} frames).`;
+    renderAudioTimeline(uploadedDac?.navStatus ?? decoder.status);
     maybeAutoStartAfterPageCount(decoder.status);
     if (playbackRequested) void continueDacPlayback();
     else decodeAhead();
@@ -1913,10 +1951,10 @@ function maybeAutoStartAfterPageCount(status = decoder.status) {
 
 elements.autoPlayAfterPages.addEventListener('change', () => {
   const selected = Number(elements.autoPlayAfterPages.value);
-  if (![1, 2, 3, 4, 5].includes(selected)) return;
+  if (!Number.isInteger(selected) || selected < 1 || selected > 10) return;
   autoPlayAfterPages = selected;
   try {
-    localStorage.setItem('soundbook-auto-play-after-pages', String(selected));
+    localStorage.setItem('soundbook-auto-play-after-decoded-pages', String(selected));
   } catch {}
   maybeAutoStartAfterPageCount(decoder.status);
 });

@@ -178,7 +178,7 @@ function hideCpuFallbackBanner() {
 const qrWorker = new Worker(new URL('../../../web/src/workers/qr-worker.js', import.meta.url), { type: 'module' });
 const dacWorker = new Worker(new URL('./workers/dac-decoder-worker.js', import.meta.url), { type: 'module' });
 const FRAME_INTERVAL_MS = 500;
-const PLAYBACK_SCAN_INTERVAL_MS = FRAME_INTERVAL_MS;
+const PLAYBACK_SCAN_INTERVAL_MS = 1000;
 
 let mediaStream;
 let animationFrameId = 0;
@@ -257,18 +257,15 @@ function recordQrTaskDuration() {
 
 function shouldScanBeforeNextDacDecode() {
   return Boolean(
-    mediaStream && !decoder.complete && !dacDecodeInProgress && !dacPumpStarting &&
-    !workerBusy && !processingQrBatch &&
-    performance.now() - lastFrameAt >= getPlaybackScanIntervalMs() &&
-    hasEnoughAudioForQrScan(),
+    mediaStream && !decoder.complete && !workerBusy && !processingQrBatch &&
+    performance.now() - lastFrameAt >= getPlaybackScanIntervalMs(),
   );
 }
 
 function continueDacPlayback() {
-  if (!playbackRequested || qrReadbackInProgress || workerBusy || processingQrBatch) {
+  if (!playbackRequested || dacPumpStarting) {
     return Promise.resolve();
   }
-  if (!dacWaitingForMore && shouldScanBeforeNextDacDecode()) return Promise.resolve();
   return pumpDacPlayback();
 }
 
@@ -1104,7 +1101,7 @@ qrWorker.addEventListener('error', (event) => {
 const dacSources = new Set();
 
 async function pumpDacPlayback() {
-  if (!playbackRequested || !dacPrepared || dacDecodeInProgress || dacPumpStarting ||
+  if (!playbackRequested || !dacPrepared || dacPumpStarting ||
       !activeDacSource()) return;
   dacPumpStarting = true;
   try {
@@ -1136,8 +1133,14 @@ async function pumpDacPlayback() {
       cachedStore.sampleRate,
       end - dacNextFrame,
     );
+    decodeAhead();
     return;
   }
+
+  decodeAhead();
+  dacWaitingForMore = !source.complete && !dacDecodeInProgress;
+  updatePlaybackUi(decoder.status);
+  return;
 
   let headerRange;
   let range;
@@ -1189,7 +1192,8 @@ async function pumpDacPlayback() {
   // decoding a partial chunk every time a page arrives collapses throughput. Unless the book is
   // complete, wait until a whole chunk plus its right-hand context is available.
   const fullChunkFrames = profile.coreFrames + profile.contextFrames;
-  if (availableCoreFrames < 1 || (!source.complete && availableCoreFrames < fullChunkFrames)) {
+  if (availableCoreFrames < 1 ||
+      (!source.complete && availableCoreFrames < fullChunkFrames)) {
     dacWaitingForMore = !source.complete;
     updatePlaybackUi(decoder.status);
     return;
@@ -1370,6 +1374,12 @@ dacWorker.addEventListener('message', (event) => {
       return;
     }
     storeDecodedPcm(pending, event.data);
+    const seconds = pending.coreFrames * pending.samplesPerFrame / pending.sampleRate;
+    elements.dacStatus.textContent = `DAC decoder: ${(seconds * 1000 / event.data.decodeMs).toFixed(2)}× real time (${pending.coreFrames} frames).`;
+    maybeAutoStartAfterPageCount(decoder.status);
+    if (playbackRequested) void continueDacPlayback();
+    else decodeAhead();
+    return;
     if (pending.stale) {
       if (playbackRequested) void continueDacPlayback();
       return;
@@ -1420,6 +1430,42 @@ dacWorker.addEventListener('message', (event) => {
     scheduleChunk(pcm.subarray(cropStart, cropEnd), pending.sampleRate, pending.coreFrames);
   }
 });
+
+function decodeAhead() {
+  const source = activeDacSource();
+  if (!dacPrepared || dacDecodeInProgress || !source) return;
+  const header = source.getTokenFrames(0, 1)?.header;
+  if (!header) return;
+  const profile = resolveSbacDacProfile(header);
+  const store = activePcmStore(header, profile);
+  let start = dacNextFrame;
+  while (start < header.frameCount && store.have[start]) start += 1;
+  if (start >= header.frameCount) return;
+  const leftContext = Math.min(profile.contextFrames, start);
+  const range = source.getTokenFrames(start - leftContext, leftContext + profile.coreFrames + profile.contextFrames);
+  if (!range) return;
+  const available = range.frameCount - leftContext;
+  if (available < 1 || (!source.complete && available < profile.coreFrames + profile.contextFrames)) return;
+  const coreFrames = Math.min(profile.coreFrames, available);
+  const frameCount = coreFrames + 2 * profile.contextFrames;
+  const codes = new Uint16Array(frameCount * profile.codebookCount);
+  codes.set(range.tokens, (profile.contextFrames - leftContext) * profile.codebookCount);
+  dacDecodeInProgress = true;
+  dacWaitingForMore = false;
+  dacFrameTotal = header.frameCount;
+  const requestId = ++dacRequestId;
+  pendingDacDecodes.set(requestId, {
+    coreFrames,
+    contextFrames: profile.contextFrames,
+    samplesPerFrame: profile.samplesPerFrame,
+    sampleRate: profile.sampleRate,
+    startFrame: start,
+    totalSamples: Math.round(range.header.durationMicros * profile.sampleRate / 1_000_000),
+    store,
+    submittedAt: performance.now(),
+  });
+  dacWorker.postMessage({ type: 'decode', requestId, profileId: profile.id, codes, frameCount, coreFrames }, [codes.buffer]);
+}
 
 function scheduleChunk(samples, sampleRate, coreFrames) {
   const buffer = dacAudioContext.createBuffer(1, samples.length, sampleRate);
@@ -1836,6 +1882,7 @@ async function toggleDacPlayback(expectedDirect) {
 }
 
 function maybeAutoStartAfterPageCount(status = decoder.status) {
+  decodeAhead();
   const requiredPages = Number.isInteger(status.pageCount)
     ? Math.min(autoPlayAfterPages, status.pageCount)
     : autoPlayAfterPages;
@@ -1850,6 +1897,15 @@ function maybeAutoStartAfterPageCount(status = decoder.status) {
     status.completedPages < requiredPages ||
     !activeDacSource()?.getTokenFrames(0, 1)
   ) return;
+
+  const data = getPageBoundaryData(status);
+  if (!data) return;
+  const pageFrames = getPageBoundaryFrame(requiredPages, status, data);
+  const target = Math.min(data.header.frameCount,
+    Math.max(DAC_CORE_FRAMES, Math.floor(pageFrames / DAC_CORE_FRAMES) * DAC_CORE_FRAMES));
+  for (let frame = 0; frame < target; frame += 1) {
+    if (!livePcmStore?.have[frame]) return;
+  }
 
   autoStartAfterPageThresholdTriggered = true;
   void toggleDacPlayback(false);

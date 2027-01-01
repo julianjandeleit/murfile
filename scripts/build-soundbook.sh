@@ -27,8 +27,12 @@ OUT=dist/soundbook
 rm -rf "$OUT"
 [ -d node_modules ] || npm ci
 
-# build:soundbook runs prebuild:soundbook (scripts/copy-ort-wasm.js) first.
-npm run build:soundbook
+# Local builds prepare the DAC ONNX models automatically. Deployment builds omit them.
+if [ "$MODE" = deploy ]; then
+  SOUNDBOOK_SKIP_DAC_MODEL_SETUP=1 npm run build:soundbook
+else
+  npm run build:soundbook
+fi
 
 if [ "$MODE" = deploy ]; then
   # Large runtime assets are served by the Worker, not uploaded as static assets.

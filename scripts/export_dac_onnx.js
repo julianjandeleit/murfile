@@ -5,9 +5,9 @@ import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { DAC_16K_WEIGHTS_SHA256 as MODEL_16K_SHA256 } from './dac-model-config.js';
 
 const MODEL_44K_SHA256 = '6128ebff483a41422b0164d079a3773b0d8d82e64c4293d775994cbf8baf913a';
-const MODEL_16K_SHA256 = '95ab7176b67137d4d4c6c54b8d6ef3cea797faec228cb03ad084badcad570b4d';
 const MODEL_REVISION = 'c1bc521685adf9cfe247bc39a5ca58917eda1ac4';
 
 function parseArgs(argv) {
@@ -85,13 +85,32 @@ async function main() {
       '--sample-rate', String(sampleRate),
       '--frame-count', frameCount,
     ];
-    if (options.fp16 && component === 'decoder') args.push('--fp16');
     runPython(python, script, args);
   }
 
   const prefix = is16k ? 'dac_16k' : 'dac_44khz';
   const quantizerPath = join(output, `${prefix}_quantizer.onnx`);
   const decoderPath = join(output, `${prefix}_decoder.onnx`);
+
+  if (options.fp16) {
+    const fp16Path = join(output, `${prefix}_decoder_fp16.onnx`);
+    const fp16Python = process.env.DAC_FP16_PYTHON ?? python;
+    const fp16Script = fileURLToPath(new URL('./export_dac_fp16.py', import.meta.url));
+    console.log('\n=== Converting decoder to FP16 in the isolated converter environment ===\n');
+    const conversion = spawnSync(fp16Python, [
+      fp16Script,
+      '--input', decoderPath,
+      '--output', fp16Path,
+    ], {
+      stdio: 'inherit',
+    });
+    if (conversion.error) {
+      throw new Error(`Could not run FP16 converter: ${conversion.error.message}`);
+    }
+    if (conversion.status !== 0) {
+      throw new Error('FP16 decoder conversion failed.');
+    }
+  }
   const profile = is16k ? {
     model: 'descript-audio-codec',
     release: '0.0.5',

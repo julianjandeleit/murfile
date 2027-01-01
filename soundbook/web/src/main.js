@@ -1135,15 +1135,48 @@ qrWorker.addEventListener('error', (event) => {
   if (playbackRequested) void continueDacPlayback();
 });
 
+function ensureAudioContext() {
+  if (dacAudioContext) return dacAudioContext;
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = 'playback';
+  } catch {}
+  const context = new AudioContext();
+  dacAudioContext = context;
+  context.addEventListener('statechange', () => {
+    console.info(`[Soundbook] AudioContext: ${context.state}`);
+    if (context.state === 'running' && playbackRequested) {
+      void continueDacPlayback();
+    }
+  });
+  return context;
+}
+
+// Unlock audio during genuine user interaction, before playback is requested.
+function unlockAudio(event) {
+  if (event.target?.closest?.('#playbackButton, #uploadedPlaybackButton')) return;
+  if (!playbackRequested && dacSources.size > 0) return;
+  try {
+    const context = ensureAudioContext();
+    if (context.state !== 'running') void context.resume().catch((error) => {
+      console.warn('[Soundbook] Audio unlock failed:', error);
+    });
+  } catch (error) {
+    console.warn('[Soundbook] Audio context creation failed:', error);
+  }
+}
+
+document.addEventListener('touchend', unlockAudio, true);
+document.addEventListener('click', unlockAudio, true);
+
 const dacSources = new Set();
 
 async function pumpDacPlayback() {
   if (!playbackRequested || !dacPrepared || dacPumpStarting ||
       !activeDacSource()) return;
   dacPumpStarting = true;
+  let context;
   try {
-    if (!dacAudioContext) dacAudioContext = new AudioContext();
-    if (dacAudioContext.state === 'suspended') await dacAudioContext.resume();
+    context = ensureAudioContext();
   } catch (error) {
     dacPumpStarting = false;
     playbackRequested = false;
@@ -1151,6 +1184,30 @@ async function pumpDacPlayback() {
     updatePlaybackUi(decoder.status);
     return;
   }
+
+  if (context.state !== 'running') {
+    // Call resume synchronously in the current user gesture; never await it here.
+    dacPumpStarting = false;
+    elements.dacStatus.textContent = 'Enabling audio output…';
+    let resumePromise;
+    try {
+      resumePromise = context.resume();
+    } catch (error) {
+      playbackRequested = false;
+      elements.dacStatus.textContent = `Audio output could not start: ${error.message}`;
+      updatePlaybackUi(decoder.status);
+      return;
+    }
+    void resumePromise.catch((error) => {
+      console.warn('[Soundbook] Audio resume failed:', error);
+      if (!playbackRequested) return;
+      playbackRequested = false;
+      elements.dacStatus.textContent = `Audio output could not start: ${error.message}`;
+      updatePlaybackUi(decoder.status);
+    });
+    return;
+  }
+
   dacPumpStarting = false;
   const source = activeDacSource();
   if (!playbackRequested || !source) return;
